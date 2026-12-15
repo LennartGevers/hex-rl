@@ -1,0 +1,29 @@
+[project]
+name = "hex-rl"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "lgevers", email = "lgevers@uni-muenster.de" }
+]
+requires-python = ">=3.14"
+dependencies = [
+    "equinox>=0.13.8",
+    "ipykernel>=7.4.0",
+    "jax>=0.12.1",
+    "matplotlib>=3.11.2",
+    "mctx>=0.0.71",
+    "optax>=0.2.9",
+    "pgx>=2.6.0",
+    "pytest>=9.2.0",
+    "ruff>=0.17.7",
+    "seaborn>=0.13.2",
+    "tqdm>=4.70.1",
+]
+
+[project.scripts]
+hex-rl = "hex_rl:main"
+
+[build-system]
+requires = ["uv_build>=0.13.13,<0.14.0"]
+build-backend = "uv_build"
