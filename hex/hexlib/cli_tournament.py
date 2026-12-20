@@ -8,7 +8,7 @@ from .evaluate import play, print_table, summarize
 
 def main(description: str = ""):
     parser = argparse.ArgumentParser(description=description, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("agents", nargs="+", help="random, path, bridge, or network files")
+    parser.add_argument("agents", nargs="+", help="random, path, bridge, network files, or package.module:factory (e.g. a JAX agent)")
     parser.add_argument("--games", type=int, default=1000, help="per pairing, half with each colour")
     parser.add_argument("--opening", type=int, default=2, help="random stones at the start of a game")
     parser.add_argument("--temperature", type=float, default=0.0,

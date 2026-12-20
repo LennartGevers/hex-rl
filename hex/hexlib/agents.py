@@ -12,6 +12,9 @@ environment raises an error.
 
 from __future__ import annotations
 
+import importlib
+import os
+
 import torch
 
 from .files import load_network
@@ -102,8 +105,13 @@ BOTS = {
 }
 
 
+def is_python(spec: str) -> bool:
+    """'package.module:factory', e.g. a JAX agent: `hex_rl.hexlib_adapter:one_ply_agent`."""
+    return ":" in spec and not os.path.exists(spec)
+
+
 def is_file(spec: str) -> bool:
-    return spec not in BOTS
+    return spec not in BOTS and not is_python(spec)
 
 
 def board_of(specs: list[str], size: int) -> HexConfig:
@@ -113,9 +121,17 @@ def board_of(specs: list[str], size: int) -> HexConfig:
 
 
 def make_agent(spec: str, cfg: HexConfig, device="cpu", temperature: float = 0.0) -> Agent:
-    """'random', 'path', 'bridge', or the path of a network file."""
+    """'random', 'path', 'bridge', 'package.module:factory', or the path of a network file.
+
+    A factory is called with `cfg` and returns an agent (see `Agent`).
+    """
     if spec in BOTS:
         return BOTS[spec]()
+    if is_python(spec):
+        module, _, attr = spec.partition(":")
+        agent = getattr(importlib.import_module(module), attr)(cfg)
+        agent.name = spec
+        return agent
     model, trained_for = load_network(spec, device)
     if trained_for != cfg:
         raise ValueError(f"{spec} plays on {trained_for.size} x {trained_for.size}, "
