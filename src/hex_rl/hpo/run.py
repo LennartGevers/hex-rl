@@ -51,6 +51,7 @@ def make_objective(
     eval_games: int = 128,
     eval_simulations: int = 16,
     base: dict | None = None,
+    final_opponents=(),
     train_api=None,
     scorer=None,
     run_dir: str | Path | None = None,
@@ -137,13 +138,17 @@ def make_objective(
                     steps * cfg.selfplay_batch / metrics["selfplay_s"]
                 )
             while state["rung"] < len(RUNGS) and clock.fraction >= RUNGS[state["rung"]]:
+                final = state["rung"] == len(RUNGS) - 1
+                # The final rung adds the stronger (slower) anchors.
+                opps = tuple(opponents) + (tuple(final_opponents) if final else ())
                 s = scorer(
                     model,
                     env,
-                    opponents,
+                    opps,
                     eval_games,
                     eval_simulations,
                     seed=trial.number,
+                    prune=getattr(cfg, "prune_dead_cells", False),
                 )
                 state["score"] = s["mean"]
                 step = int(RUNGS[state["rung"]] * budget_s)
@@ -190,6 +195,24 @@ def make_objective(
     return objective
 
 
+def _final_opponents(spec: str) -> tuple[str, ...]:
+    """Parse --final-opponents; drop hexlib anchors (with a warning) if torch
+    is missing, so a worker without the hexlib extra still runs."""
+    from hex_rl.hpo.evaluate import JAX_OPPONENTS
+
+    names = tuple(o for o in spec.split(",") if o)
+    if any(n not in JAX_OPPONENTS for n in names):
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            print(
+                f"WARNING: --final-opponents {spec} needs torch (`uv sync --extra hexlib`);"
+                " scoring the final rung without them"
+            )
+            names = tuple(n for n in names if n in JAX_OPPONENTS)
+    return names
+
+
 def main(argv=None) -> None:
     import optuna
 
@@ -226,7 +249,13 @@ def main(argv=None) -> None:
     )
     p.add_argument("--eval-games", type=int, default=128)
     p.add_argument("--eval-simulations", type=int, default=16)
-    p.add_argument("--opponents", default="one_ply", help="comma-separated")
+    p.add_argument("--opponents", default="one_ply", help="comma-separated, every rung")
+    p.add_argument(
+        "--final-opponents",
+        default="bridge,strong7",
+        help="comma-separated, added at the final rung only; hexlib bots or networks "
+        "(needs `uv sync --extra hexlib`); empty string = none",
+    )
     p.add_argument(
         "--base",
         default="{}",
@@ -256,6 +285,7 @@ def main(argv=None) -> None:
         CostModel.load(args.cost_model),
         budget_s=args.budget_s,
         opponents=tuple(args.opponents.split(",")),
+        final_opponents=_final_opponents(args.final_opponents),
         eval_games=args.eval_games,
         eval_simulations=args.eval_simulations,
         base=json.loads(args.base),

@@ -119,7 +119,7 @@ def test_objective_runs_to_budget_and_reports_rungs():
         a_move=0.0, b_move=0.0, a_train=1.0, b_train=0.0
     )  # 1 s per train step
     # Score rises with the learning rate so TPE has something to see.
-    scorer = lambda model, env, opps, games, sims, seed: {"mean": 0.5}
+    scorer = lambda model, env, opps, games, sims, seed, **kw: {"mean": 0.5}
     obj = make_objective(cm, budget_s=160.0, train_api=fake_api, scorer=scorer)
     study = optuna.create_study(direction="maximize")
     study.optimize(obj, n_trials=2)
@@ -202,3 +202,37 @@ def test_knowledge_factors_scale_the_clock():
     clock.add_selfplay(moves=1, batch=1, sims=1)
     clock.add_train(steps=1, batch=1)
     assert clock.seconds == pytest.approx(1.5 * 1.1 + 2.0)
+
+
+def test_final_opponents_only_at_last_rung():
+    cm = CostModel(a_move=0.0, b_move=0.0, a_train=1.0, b_train=0.0)
+    seen = []
+
+    def scorer(model, env, opps, games, sims, seed, **kw):
+        seen.append(opps)
+        return {"mean": 0.5}
+
+    obj = make_objective(
+        cm,
+        budget_s=160.0,
+        train_api=fake_api,
+        scorer=scorer,
+        final_opponents=("bridge",),
+    )
+    optuna.create_study(direction="maximize").optimize(obj, n_trials=1)
+    assert seen == [("one_ply",), ("one_ply",), ("one_ply", "bridge")]
+
+
+def test_hexlib_anchors():
+    pytest.importorskip("torch")
+    from hex_rl.hpo.evaluate import hexlib_match, score
+
+    rand = opponent("random", 7)
+    # Orientation sanity: a random mover must lose badly to the bridge bot.
+    assert hexlib_match(rand, 7, "bridge", 32, seed=0) < 0.2
+    assert hexlib_match(opponent("one_ply", 7), 7, "path", 32, seed=0) >= 0.0
+    net = Network(7, channels=8, num_blocks=1, key=jax.random.PRNGKey(0))
+    s = score(net, make_env(7), ("one_ply", "strong7"), num_games=8, num_simulations=2)
+    assert 0.0 <= s["strong7"] <= 1.0 and set(s) == {"one_ply", "strong7", "mean"}
+    with pytest.raises(ValueError):
+        hexlib_match(rand, 7, "strong5", 4)
