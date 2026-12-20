@@ -14,7 +14,8 @@ from hexlib import HexConfig, VecHex, win_rate
 from hexlib.agents import make_agent
 
 from hex_rl.hex_env import make_env
-from hex_rl.hexlib_adapter import JaxAgent, make_one_ply_act, random_act
+from hex_rl.hexlib_adapter import JaxAgent
+from hex_rl.simple_agents import make_one_ply_act, random_act
 
 B = 64
 
@@ -60,15 +61,15 @@ def test_cells_come_back_in_hexlib_view():
 
 def test_tournament_specs_and_strength():
     cfg = HexConfig(size=5)
-    agent = make_agent("hex_rl.hexlib_adapter:one_ply_agent", cfg)
+    agent = make_agent("hex_rl.simple_agents:one_ply_agent", cfg)
     assert win_rate(cfg, agent, make_agent("random", cfg), 200, seed=0) > 0.8
-    assert win_rate(cfg, JaxAgent(make_one_ply_act(5), 5), make_agent("hex_rl.hexlib_adapter:random_agent", cfg),
+    assert win_rate(cfg, JaxAgent(make_one_ply_act(5), 5), make_agent("hex_rl.simple_agents:random_agent", cfg),
                     200, seed=1) > 0.8
 
 
 def test_greedy_act_masks_occupied_cells_and_swap():
     """A fake network that prefers the swap, then cell 0: must never play either once illegal."""
-    from hex_rl.hexlib_adapter import make_greedy_act
+    from hex_rl.simple_agents import make_greedy_act
 
     n = 5
     pref = jnp.arange(n * n + 1, 0, -1.0).at[-1].set(100.0)  # swap best, then cell 0, 1, ...
@@ -81,8 +82,8 @@ def test_greedy_act_masks_occupied_cells_and_swap():
 
 def test_greedy_act_with_the_real_network():
     """An untrained hex_rl.network.Network plays full 7 x 7 games through the adapter."""
-    from hex_rl.hexlib_adapter import make_greedy_act
     from hex_rl.network import Network
+    from hex_rl.simple_agents import make_greedy_act
 
     n = 7
     net = Network(n, channels=16, num_blocks=1, key=jax.random.PRNGKey(0))

@@ -106,7 +106,7 @@ BOTS = {
 
 
 def is_python(spec: str) -> bool:
-    """'package.module:factory', e.g. a JAX agent: `hex_rl.hexlib_adapter:one_ply_agent`."""
+    """'package.module:factory', e.g. a JAX agent: `hex_rl.simple_agents:one_ply_agent`."""
     return ":" in spec and not os.path.exists(spec)
 
 
