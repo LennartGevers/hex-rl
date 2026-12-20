@@ -19,6 +19,7 @@ dependencies = [
     "pytest>=9.2.0",
     "ruff>=0.17.7",
     "seaborn>=0.13.2",
+    "svgwrite>=1.4.3",
     "tqdm>=4.70.1",
 ]
 
