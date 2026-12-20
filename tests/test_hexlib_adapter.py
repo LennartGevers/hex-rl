@@ -35,7 +35,10 @@ def test_rebuilt_states_match_pgx(n):
         if not live.any():
             break
         rebuilt = agent.states(vec.observe().board)
-        np.testing.assert_array_equal(np.asarray(rebuilt.observation)[live], np.asarray(state.observation)[live])
+        obs = np.asarray(state.observation).copy()
+        obs[..., 3] = False  # swap rule off: the adapter never shows "can swap"
+        np.testing.assert_array_equal(np.asarray(rebuilt.observation)[live], obs[live])
+        assert not np.asarray(rebuilt.observation)[..., 3].any()
         mask = np.asarray(state.legal_action_mask).copy()
         mask[:, -1] = False  # pgx offers the swap on move 2, the adapter does not
         np.testing.assert_array_equal(np.asarray(rebuilt.legal_action_mask)[live], mask[live])
