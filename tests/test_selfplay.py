@@ -25,6 +25,13 @@ def test_sized_env_plays_to_the_end():
     assert sorted(np.asarray(state.rewards).tolist()) == [-1.0, 1.0]
 
 
+def test_swap_rule_is_off():
+    env = make_env(3)
+    state = env.step(env.init(jax.random.PRNGKey(0)), 4)
+    assert not bool(state.legal_action_mask[-1])
+    assert not bool(state.observation[..., 3].any())
+
+
 def test_selfplay_value_targets_are_game_outcomes():
     env = make_env(3)
     model = Network(3, channels=8, num_blocks=1, key=jax.random.PRNGKey(0))

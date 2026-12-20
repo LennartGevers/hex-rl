@@ -27,12 +27,22 @@ class SizedHex(pgx.hex.Hex):
             _x=x,
         )
 
+    # Swap rule is OFF (Lenny, 2026-12-20), matching the hex/ engine. The swap
+    # action stays in the action space so shapes match pgx, but it is never
+    # legal, and the "can swap" observation plane is always zero.
+    def _step(self, state, action, key):
+        state = super()._step(state, action, key)
+        return state.replace(legal_action_mask=state.legal_action_mask.at[-1].set(False))
+
+    def _observe(self, state, player_id):
+        return super()._observe(state, player_id).at[..., 3].set(False)
+
 
 def make_env(size: int) -> SizedHex:
-    """Hex with the swap rule. Actions 0..size*size-1 place a stone, the last
-    action (size*size) is "swap", legal only on the second move.
+    """Hex without the swap rule. Actions 0..size*size-1 place a stone; the
+    last action (size*size, pgx's swap) is never legal.
 
     Observations are (size, size, 4) bools from the current player's view:
-    own stones, opponent stones, colour plane, can-swap plane.
+    own stones, opponent stones, colour plane, can-swap plane (always 0).
     """
     return SizedHex(size=size)
