@@ -1,3 +1,5 @@
+import itertools
+
 import jax
 import numpy as np
 import pytest
@@ -57,7 +59,7 @@ def test_winning_path_connects_edges(size, seed):
     axis = 0 if colour > 0 else 1
     assert path[0][axis] == 0 and path[-1][axis] == size - 1
     assert all(stones[rc] == colour for rc in path)
-    for (r0, c0), (r1, c1) in zip(path, path[1:]):
+    for (r0, c0), (r1, c1) in itertools.pairwise(path):
         assert (r1 - r0, c1 - c0) in {(0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1)}
 
 
