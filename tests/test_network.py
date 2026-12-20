@@ -4,7 +4,7 @@ import jax.numpy as jnp
 import pgx
 import pytest
 
-from hex_rl.network import ActorHead, CriticHead, Network, ResNetBlock
+from hex_rl.network import BOARD_SIZE, ActorHead, CriticHead, Network, ResNetBlock
 
 
 @pytest.fixture(scope="module")
@@ -14,8 +14,8 @@ def key():
 
 def test_resnet_block_preserves_shape(key):
     block = ResNetBlock(16, key=key)
-    x = jnp.ones((16, 11, 11))
-    assert block(x).shape == (16, 11, 11)
+    x = jnp.ones((16, 7, 7))
+    assert block(x).shape == (16, 7, 7)
 
 
 def test_heads_shapes(key):
@@ -46,13 +46,18 @@ def test_network_other_board_sizes(key, size):
     assert value.shape == ()
 
 
+def test_default_board_size_is_7(key):
+    net = Network(key=key)
+    assert BOARD_SIZE == 7
+    assert net.board_size == 7
+    assert net.num_actions == 7 * 7 + 1
+
+
 def test_network_batched_jit(key):
-    env = pgx.make("hex")
-    keys = jax.random.split(key, 8)
-    state = jax.vmap(env.init)(keys)
-    net = Network(11, channels=16, num_blocks=2, key=key)
-    logits, value = eqx.filter_jit(eqx.filter_vmap(net))(state.observation)
-    assert logits.shape == (8, 122)
+    obs = jax.random.bernoulli(key, 0.3, (8, 7, 7, 4))
+    net = Network(channels=16, num_blocks=2, key=key)
+    logits, value = eqx.filter_jit(eqx.filter_vmap(net))(obs)
+    assert logits.shape == (8, 50)
     assert value.shape == (8,)
     assert jnp.all(jnp.isfinite(logits))
     assert jnp.all(jnp.abs(value) <= 1.0)
@@ -60,10 +65,10 @@ def test_network_batched_jit(key):
 
 @pytest.mark.parametrize("channels,num_blocks", [(8, 0), (32, 1), (64, 4)])
 def test_network_is_configurable(key, channels, num_blocks):
-    net = Network(11, channels=channels, num_blocks=num_blocks, key=key)
+    net = Network(channels=channels, num_blocks=num_blocks, key=key)
     assert len(net.blocks) == num_blocks
-    logits, value = net(jnp.zeros((11, 11, 4), dtype=bool))
-    assert logits.shape == (122,)
+    logits, value = net(jnp.zeros((7, 7, 4), dtype=bool))
+    assert logits.shape == (50,)
     assert value.shape == ()
 
 
