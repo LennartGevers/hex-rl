@@ -4,7 +4,8 @@ The network is an AlphaZero-style ResNet:
 
     observation -> stem conv -> N residual blocks -> policy head / value head
 
-Input is a single, unbatched pgx Hex observation of shape ``(n, n, 4)``
+Input is a single, unbatched pgx-style Hex observation of shape ``(n, n, 4)``,
+with ``n = BOARD_SIZE = 7`` by default
 (channels last, as pgx returns it). Use ``jax.vmap`` for batches.
 
 Outputs:
@@ -25,6 +26,10 @@ from jaxtyping import Array, Float, PRNGKeyArray, Shaped
 
 # pgx Hex observation has 4 feature planes per cell.
 PGX_HEX_CHANNELS = 4
+
+# Project board size, decided 2026-12-20. Note: stock pgx Hex only runs at 11x11,
+# so 7x7 training needs a patched or custom env producing (7, 7, 4) observations.
+BOARD_SIZE = 7
 
 
 def _norm(channels: int, groups: int) -> eqx.nn.GroupNorm:
@@ -119,8 +124,8 @@ class CriticHead(eqx.Module):
 class Network(eqx.Module):
     """ResNet policy/value network for pgx Hex.
 
-    Defaults are a GUESS at a "small" net for 11x11: 64 channels, 6 blocks
-    (about 0.5M parameters). Tune via hyperparameter search.
+    Defaults are a GUESS at a "small" net for 7x7: 64 channels, 6 blocks
+    (about 0.46M parameters). Tune via hyperparameter search.
     """
 
     board_size: int = eqx.field(static=True)
@@ -131,7 +136,7 @@ class Network(eqx.Module):
 
     def __init__(
         self,
-        board_size: int = 11,
+        board_size: int = BOARD_SIZE,
         *,
         channels: int = 64,
         num_blocks: int = 6,
