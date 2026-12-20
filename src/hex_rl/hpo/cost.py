@@ -39,13 +39,33 @@ class CostModel:
     a_train: float
     b_train: float
     machine: str = ""
+    # Slow-down factors for the Hex-knowledge switches. Their extra work (BFS
+    # loops, pattern checks) barely shows in XLA's FLOP count, so calibration
+    # times them directly on one reference net. First measured 2026-12-20 on a
+    # 4-core container, 7x7, 64ch x 4, 16 sims: features ~1.25, pruning ~1.06.
+    feature_factor: float = 1.0  # self-play moves with use_features
+    prune_factor: float = 1.0  # self-play moves with prune_dead_cells
+    knowledge_train_factor: float = 1.0  # train steps with features or aux heads
 
-    def move_seconds(self, batch: int, sims: int, flops: float) -> float:
+    def move_seconds(
+        self,
+        batch: int,
+        sims: int,
+        flops: float,
+        features: bool = False,
+        prune: bool = False,
+    ) -> float:
         """One batched search step: ``batch`` games each make one move."""
-        return self.a_move + self.b_move * batch * (sims + 1) * flops
+        t = self.a_move + self.b_move * batch * (sims + 1) * flops
+        if features:
+            t *= self.feature_factor
+        if prune:
+            t *= self.prune_factor
+        return t
 
-    def train_seconds(self, batch: int, flops: float) -> float:
-        return self.a_train + self.b_train * batch * flops
+    def train_seconds(self, batch: int, flops: float, knowledge: bool = False) -> float:
+        t = self.a_train + self.b_train * batch * flops
+        return t * (self.knowledge_train_factor if knowledge else 1.0)
 
     def save(self, path) -> None:
         Path(path).write_text(json.dumps(dataclasses.asdict(self), indent=2))
@@ -71,15 +91,29 @@ def forward_flops(model, obs_shape) -> float:
 class SimClock:
     """Accumulates simulated CPU seconds for one training run."""
 
-    def __init__(self, cost: CostModel, flops: float, budget_s: float):
+    def __init__(
+        self,
+        cost: CostModel,
+        flops: float,
+        budget_s: float,
+        *,
+        features: bool = False,
+        prune: bool = False,
+        aux: bool = False,
+    ):
         self.cost, self.flops, self.budget_s = cost, flops, budget_s
+        self.features, self.prune, self.aux = features, prune, aux
         self.seconds = 0.0
 
     def add_selfplay(self, moves: int, batch: int, sims: int) -> None:
-        self.seconds += moves * self.cost.move_seconds(batch, sims, self.flops)
+        self.seconds += moves * self.cost.move_seconds(
+            batch, sims, self.flops, self.features, self.prune
+        )
 
     def add_train(self, steps: int, batch: int) -> None:
-        self.seconds += steps * self.cost.train_seconds(batch, self.flops)
+        self.seconds += steps * self.cost.train_seconds(
+            batch, self.flops, self.features or self.aux
+        )
 
     @property
     def fraction(self) -> float:
@@ -105,6 +139,7 @@ def calibrate(
     batches=(32, 64, 128),
     sims=(4, 16),
     train_batches=(128, 256),
+    knowledge_kw: dict | None = None,
 ) -> CostModel:
     """Time search and train steps over a grid of networks and fit the model."""
     import optax
@@ -176,7 +211,64 @@ def calibrate(
     a_m, b_m = fit(move_rows)
     a_t, b_t = fit(train_rows)
     machine = f"{platform.platform()} | {platform.processor()} | jax {jax.__version__}"
-    return CostModel(a_m, b_m, a_t, b_t, machine=machine)
+    factors = knowledge_factors(board_size, **(knowledge_kw or {}))
+    return CostModel(a_m, b_m, a_t, b_t, machine=machine, **factors)
+
+
+def knowledge_factors(
+    board_size: int = 7,
+    channels: int = 64,
+    num_blocks: int = 4,
+    batch: int = 64,
+    sims: int = 16,
+    train_batch: int = 256,
+) -> dict:
+    """Time the Hex-knowledge switches against the plain net on one reference config."""
+    import optax
+
+    from hex_rl.env import make_env
+    from hex_rl.replay import Sample
+    from hex_rl.selfplay import make_selfplay
+    from hex_rl.train import Config, init_model, make_train_step
+
+    env = make_env(board_size)
+
+    def config(**kw):
+        return Config(
+            board_size=board_size, channels=channels, num_blocks=num_blocks, **kw
+        )
+
+    def move_time(**kw):
+        cfg = config(**kw)
+        m = init_model(cfg, jax.random.PRNGKey(0))
+        sp = make_selfplay(env, batch, 8, sims, prune=cfg.prune_dead_cells)
+        return _time(lambda mm, k: sp(mm, k)[1], m, jax.random.PRNGKey(1))
+
+    def train_time(**kw):
+        cfg = config(**kw)
+        m = init_model(cfg, jax.random.PRNGKey(0))
+        opt = optax.adamw(1e-3)
+        step = make_train_step(opt, 1.0, cfg.aux_distance_weight, cfg.aux_chain_weight)
+        b = Sample(
+            np.zeros((train_batch, *env.observation_shape), bool),
+            np.full((train_batch, env.num_actions), 1.0 / env.num_actions, np.float32),
+            np.ones((train_batch,), np.float32),
+            np.zeros((train_batch, board_size, board_size), bool),
+        )
+        st = opt.init(eqx.filter(m, eqx.is_array))
+        return _time(lambda mm, o, bb: step(mm, o, bb)[2]["loss"], m, st, b)
+
+    base = move_time()
+    out = {
+        "feature_factor": move_time(use_features=True) / base,
+        "prune_factor": move_time(prune_dead_cells=True) / base,
+        "knowledge_train_factor": train_time(
+            use_features=True, aux_distance_weight=1.0, aux_chain_weight=1.0
+        )
+        / train_time(),
+    }
+    print("knowledge factors", out, flush=True)
+    return out
 
 
 def main(argv=None) -> None:
@@ -194,6 +286,13 @@ def main(argv=None) -> None:
             "batches": (16,),
             "sims": (2,),
             "train_batches": (32,),
+            "knowledge_kw": {
+                "channels": 16,
+                "num_blocks": 1,
+                "batch": 16,
+                "sims": 2,
+                "train_batch": 32,
+            },
         }
         if args.quick
         else {}

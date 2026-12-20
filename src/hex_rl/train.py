@@ -23,7 +23,9 @@ import jax.numpy as jnp
 import numpy as np
 import optax
 
+from hex_rl import knowledge
 from hex_rl.env import make_env
+from hex_rl.knowledge_net import FEATURED_CHANNELS, KnowledgeNet
 from hex_rl.network import BOARD_SIZE, Network, make_network
 from hex_rl.replay import ReplayBuffer, Sample
 from hex_rl.selfplay import batched_forward, make_selfplay, run_search, to_samples
@@ -55,6 +57,11 @@ class Config:
     num_layers: int = 4  # transformer
     num_heads: int = 4  # transformer
     mlp_ratio: int = 2  # transformer
+    # Hex knowledge (hex_rl.knowledge); all OFF by default = the plain baseline
+    use_features: bool = False  # extra input planes: distances, bridges, dead cells
+    prune_dead_cells: bool = False  # drop provably dead cells from the search
+    aux_distance_weight: float = 0.0  # aux head: stones each player still needs
+    aux_chain_weight: float = 0.0  # aux head: final winning chain per cell
     # evaluation / checkpoints
     eval_every: int = 10
     eval_games: int = 128
@@ -84,29 +91,61 @@ class Config:
         return cls.from_dict(json.loads(Path(path).read_text()))
 
 
-def loss_fn(model: Network, batch: Sample, value_weight: float):
-    logits, value = batched_forward(model, batch.obs)
+def loss_fn(
+    model: Network,
+    batch: Sample,
+    value_weight: float,
+    dist_weight: float = 0.0,
+    chain_weight: float = 0.0,
+):
+    """Policy + value loss, plus the auxiliary losses when their weight is > 0.
+
+    Returns ``(total, parts)`` with ``parts`` a dict of the individual losses.
+    """
+    use_aux = dist_weight > 0 or chain_weight > 0  # static Python floats
+    if use_aux:
+        logits, value, dist, chain = jax.vmap(model.aux)(batch.obs)
+    else:
+        logits, value = batched_forward(model, batch.obs)
     policy_loss = optax.softmax_cross_entropy(logits, batch.policy_tgt).mean()
     value_loss = optax.l2_loss(value, batch.value_tgt).mean()
-    return policy_loss + value_weight * value_loss, (policy_loss, value_loss)
+    total = policy_loss + value_weight * value_loss
+    parts = {"policy_loss": policy_loss, "value_loss": value_loss}
+    if dist_weight > 0:
+        # Computed from the stored observation, so nothing extra is stored.
+        dist_tgt = jax.vmap(knowledge.distance_targets)(batch.obs)
+        parts["aux_distance_loss"] = optax.l2_loss(dist, dist_tgt).mean()
+        total = total + dist_weight * parts["aux_distance_loss"]
+    if chain_weight > 0:
+        # +1 on the mover's winning chain, -1 on the opponent's, 0 elsewhere.
+        sign = jnp.sign(batch.value_tgt)[:, None, None]
+        chain_tgt = batch.chain_tgt.astype(jnp.float32) * sign
+        parts["aux_chain_loss"] = optax.l2_loss(chain, chain_tgt).mean()
+        total = total + chain_weight * parts["aux_chain_loss"]
+    return total, parts
 
 
-def make_train_step(optimizer: optax.GradientTransformation, value_weight: float):
+def make_train_step(
+    optimizer: optax.GradientTransformation,
+    value_weight: float,
+    dist_weight: float = 0.0,
+    chain_weight: float = 0.0,
+):
     @eqx.filter_jit
     def train_step(model, opt_state, batch: Sample):
-        (loss, (pl, vl)), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(
-            model, batch, value_weight
+        (loss, parts), grads = eqx.filter_value_and_grad(loss_fn, has_aux=True)(
+            model, batch, value_weight, dist_weight, chain_weight
         )
         updates, opt_state = optimizer.update(
             grads, opt_state, eqx.filter(model, eqx.is_array)
         )
         model = eqx.apply_updates(model, updates)
-        return model, opt_state, {"loss": loss, "policy_loss": pl, "value_loss": vl}
+        return model, opt_state, {"loss": loss, **parts}
 
     return train_step
 
 
-def make_eval_vs_random(env, num_games: int, num_simulations: int):
+def make_eval_vs_random(env, num_games: int, num_simulations: int, prune: bool = False):
     """Win rate of (network + greedy Gumbel search) against a uniform random player.
 
     pgx randomises which player moves first, so the agent plays both colours.
@@ -122,7 +161,9 @@ def make_eval_vs_random(env, num_games: int, num_simulations: int):
         def body(carry, key):
             state, ret = carry
             k1, k2 = jax.random.split(key)
-            out = run_search(model, env, state, k1, num_simulations, gumbel_scale=0.0)
+            out = run_search(
+                model, env, state, k1, num_simulations, gumbel_scale=0.0, prune=prune
+            )
             rand_logits = jnp.where(state.legal_action_mask, 0.0, -jnp.inf)
             rand_action = jax.random.categorical(k2, rand_logits)
             action = jnp.where(state.current_player == agent, out.action, rand_action)
@@ -187,9 +228,20 @@ Callback = Callable[[int, Network, dict], bool | None]
 
 
 def init_model(cfg: Config, key: jax.Array) -> Network:
-    """The untrained network that ``cfg`` describes."""
+    """The untrained network that ``cfg`` describes.
+
+    With Hex knowledge switched on (``use_features`` or an aux weight > 0) it
+    is the base network wrapped in a :class:`hex_rl.knowledge_net.KnowledgeNet`;
+    otherwise the plain base network, as before.
+    """
     env = make_env(cfg.board_size)
-    return build_network(cfg, env.observation_shape[-1], key)
+    aux = cfg.aux_distance_weight > 0 or cfg.aux_chain_weight > 0
+    if not (cfg.use_features or aux):
+        return build_network(cfg, env.observation_shape[-1], key)
+    k_base, k_aux = jax.random.split(key)
+    in_ch = FEATURED_CHANNELS if cfg.use_features else env.observation_shape[-1]
+    base = build_network(cfg, in_ch, k_base)
+    return KnowledgeNet(base, use_features=cfg.use_features, aux_heads=aux, key=k_aux)
 
 
 def save_checkpoint(path: str | Path, model: Network) -> Path:
@@ -249,9 +301,20 @@ def train(
     optimizer = optax.adamw(cfg.learning_rate, weight_decay=cfg.weight_decay)
     opt_state = optimizer.init(eqx.filter(model, eqx.is_array))
 
-    selfplay = make_selfplay(env, cfg.selfplay_batch, steps, cfg.num_simulations)
-    train_step = make_train_step(optimizer, cfg.value_loss_weight)
-    evaluate = make_eval_vs_random(env, cfg.eval_games, cfg.eval_simulations)
+    selfplay = make_selfplay(
+        env,
+        cfg.selfplay_batch,
+        steps,
+        cfg.num_simulations,
+        prune=cfg.prune_dead_cells,
+        chain_targets=cfg.aux_chain_weight > 0,
+    )
+    train_step = make_train_step(
+        optimizer, cfg.value_loss_weight, cfg.aux_distance_weight, cfg.aux_chain_weight
+    )
+    evaluate = make_eval_vs_random(
+        env, cfg.eval_games, cfg.eval_simulations, prune=cfg.prune_dead_cells
+    )
     buffer = ReplayBuffer(cfg.buffer_capacity, obs_shape, num_actions)
     np_rng = np.random.default_rng(cfg.seed)
     ckpt_dir = Path(cfg.checkpoint_dir) if cfg.checkpoint_dir else None
@@ -333,8 +396,11 @@ def parse_args(argv=None) -> Config:
         description="AlphaZero-style self-play training for Hex"
     )
     for f in dataclasses.fields(Config):
+        kind = type(f.default)
+        if kind is bool:  # argparse's type=bool treats "False" as True
+            kind = lambda v: v.lower() in ("1", "true", "yes", "on")
         parser.add_argument(
-            f"--{f.name.replace('_', '-')}", type=type(f.default), default=f.default
+            f"--{f.name.replace('_', '-')}", type=kind, default=f.default
         )
     return Config(**vars(parser.parse_args(argv)))
 
