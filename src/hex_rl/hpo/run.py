@@ -45,6 +45,7 @@ def make_objective(
     eval_games: int = 128,
     eval_simulations: int = 16,
     base: dict | None = None,
+    final_opponents=(),
     train_api=None,
     scorer=None,
 ):
@@ -91,13 +92,17 @@ def make_objective(
             clock.add_train(ts - state["last_train_steps"], cfg.train_batch)
             state["last_train_steps"] = ts
             while state["rung"] < len(RUNGS) and clock.fraction >= RUNGS[state["rung"]]:
+                final = state["rung"] == len(RUNGS) - 1
+                # The final rung adds the stronger (slower) anchors.
+                opps = tuple(opponents) + (tuple(final_opponents) if final else ())
                 s = scorer(
                     model,
                     env,
-                    opponents,
+                    opps,
                     eval_games,
                     eval_simulations,
                     seed=trial.number,
+                    prune=getattr(cfg, "prune_dead_cells", False),
                 )
                 state["score"] = s["mean"]
                 step = int(RUNGS[state["rung"]] * budget_s)
@@ -133,7 +138,13 @@ def main(argv=None) -> None:
     )
     p.add_argument("--eval-games", type=int, default=128)
     p.add_argument("--eval-simulations", type=int, default=16)
-    p.add_argument("--opponents", default="one_ply", help="comma-separated")
+    p.add_argument("--opponents", default="one_ply", help="comma-separated, every rung")
+    p.add_argument(
+        "--final-opponents",
+        default="bridge,strong7",
+        help="comma-separated, added at the final rung only; hexlib bots or networks "
+        "(needs `uv sync --extra hexlib`); empty string = none",
+    )
     p.add_argument(
         "--base",
         default="{}",
@@ -160,6 +171,7 @@ def main(argv=None) -> None:
         CostModel.load(args.cost_model),
         budget_s=args.budget_s,
         opponents=tuple(args.opponents.split(",")),
+        final_opponents=tuple(o for o in args.final_opponents.split(",") if o),
         eval_games=args.eval_games,
         eval_simulations=args.eval_simulations,
         base=json.loads(args.base),
