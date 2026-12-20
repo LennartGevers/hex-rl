@@ -22,8 +22,8 @@ from hex_rl.selfplay import batched_forward, make_selfplay, run_search, to_sampl
 
 @dataclasses.dataclass
 class Config:
-    # All defaults below are GUESSES for a quick 5x5 run on CPU, not tuned.
-    board_size: int = 5
+    # All defaults below are GUESSES for a quick 7x7 run on CPU, not tuned.
+    board_size: int = 7
     seed: int = 0
     iterations: int = 100
     # self-play
