@@ -15,7 +15,7 @@ import numpy as np
 import optax
 
 from hex_rl.env import make_env
-from hex_rl.network import Network
+from hex_rl.network import BOARD_SIZE, Network
 from hex_rl.replay import ReplayBuffer, Sample
 from hex_rl.selfplay import batched_forward, make_selfplay, run_search, to_samples
 
@@ -23,7 +23,7 @@ from hex_rl.selfplay import batched_forward, make_selfplay, run_search, to_sampl
 @dataclasses.dataclass
 class Config:
     # All defaults below are GUESSES for a quick 7x7 run on CPU, not tuned.
-    board_size: int = 7
+    board_size: int = BOARD_SIZE
     seed: int = 0
     iterations: int = 100
     # self-play
