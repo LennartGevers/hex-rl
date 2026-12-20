@@ -17,11 +17,11 @@ seconds. Real studies use the cost model calibrated on the MacBook Air.
 
 import argparse
 import json
-import os
-import subprocess
 import sys
 import time
 from pathlib import Path
+
+from hex_rl.hpo.launch import start_workers, wait_workers
 
 
 def check_devices(allow_cpu: bool) -> int:
@@ -72,9 +72,6 @@ def main(argv=None) -> None:
         )
     )
     cmd = [
-        sys.executable,
-        "-m",
-        "hex_rl.hpo.run",
         "--cost-model",
         str(cost_path),
         "--run-dir",
@@ -98,20 +95,9 @@ def main(argv=None) -> None:
         cmd += ["--wandb-entity", args.wandb_entity]
 
     t0 = time.time()
-    procs = []
-    for i in range(args.workers):
-        env = dict(os.environ)
-        if n_gpus:
-            env["CUDA_VISIBLE_DEVICES"] = str(i)
-            env.setdefault("XLA_PYTHON_CLIENT_PREALLOCATE", "false")
-        log = open(study_dir / f"worker{i}.log", "w")  # noqa: SIM115 (closed below)
-        print(f"worker {i}: {' '.join(cmd)}  (log: {log.name})")
-        procs.append(
-            (subprocess.Popen(cmd, env=env, stdout=log, stderr=subprocess.STDOUT), log)
-        )
-    codes = [proc.wait() for proc, _ in procs]
-    for _, log in procs:
-        log.close()
+    gpus = [str(i) for i in range(args.workers)] if n_gpus else []
+    procs = start_workers(cmd, study_dir, gpus, cpu_workers=args.workers)
+    codes = wait_workers(procs)
     print(f"workers finished in {time.time() - t0:.0f}s with exit codes {codes}")
 
     problems = []
