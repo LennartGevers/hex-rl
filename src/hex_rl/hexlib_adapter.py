@@ -34,7 +34,9 @@ What the adapter translates
    `tournament.py`, which alternate colours like normal moves.
 3. The swap move. pgx has one extra action, index n * n, legal only on move 2.
    hexlib has no swap rule, so the adapter sets it to illegal in
-   `legal_action_mask`. If the agent plays it anyway, `act` raises.
+   `legal_action_mask` and sets observation channel 3 ("can swap") to 0
+   everywhere, like the self-play env with the swap rule off. If the agent
+   plays the swap anyway, `act` raises.
 4. pgx's internal board. pgx stores each chain of stones as one id (positive
    for the player to move, negative for the opponent) and uses those ids to
    detect a win in `env.step`. The adapter recomputes the chains, so stepping
@@ -105,9 +107,8 @@ def _make_state_fn(env: pgx.hex.Hex, n: int):
         state = pgx.hex.State(current_player=colour, legal_action_mask=legal, _step_count=stones.astype(jnp.int32),
                               _player_order=jnp.int32([0, 1]), _x=x,
                               observation=jnp.zeros((n, n, 4), jnp.bool_))
-        # GUESS: the observation is what pgx itself would show, so channel 3 ("can swap") is
-        # True on move 2 although the swap is masked out. Only matters with `--opening 1`.
-        return state.replace(observation=env.observe(state))
+        # Swap rule off (as in self-play): channel 3 ("can swap") is always 0, also on move 2.
+        return state.replace(observation=env.observe(state).at[..., 3].set(False))
 
     return jax.jit(jax.vmap(one))
 
