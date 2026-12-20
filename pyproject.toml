@@ -36,6 +36,11 @@ hexlib = [
 ]
 hpo = [
     "optuna>=5.1.0",
+    "optuna-dashboard>=0.21.0",
+    "wandb>=0.32.0",
+]
+cuda = [
+    "jax[cuda12]>=0.12.1",
 ]
 
 [build-system]
