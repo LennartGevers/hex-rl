@@ -126,7 +126,7 @@ def test_objective_runs_to_budget_and_reports_rungs():
     t = study.trials[0]
     assert t.state == optuna.trial.TrialState.COMPLETE
     assert t.value == 0.5
-    assert sorted(t.intermediate_values) == [10, 40, 160]
+    assert sorted(t.intermediate_values) == [5, 20, 80, 160]
 
 
 class FakeWandb:
@@ -153,7 +153,7 @@ def test_objective_writes_run_folder(tmp_path):
     from hex_rl.hpo.storage import make_storage
 
     cm = CostModel(a_move=0.0, b_move=0.0, a_train=1.0, b_train=0.0)
-    scores = iter([0.2, 0.9, 0.5] * 2)
+    scores = iter([0.2, 0.9, 0.3, 0.5] * 2)
     scorer = lambda *a, **k: {"mean": next(scores)}
     wb = FakeWandb()
     obj = make_objective(
@@ -173,10 +173,10 @@ def test_objective_writes_run_folder(tmp_path):
     assert json.loads((d / "config.json").read_text())["board_size"] == 5
     info = json.loads((d / "trial.json").read_text())
     assert info["state"] == "COMPLETE" and info["wandb_run_id"] == "run-1"
-    # Rung scores 0.2, 0.9, 0.5: the worst (rung 1) is deleted.
+    # Rung scores 0.2, 0.9, 0.3, 0.5: only the best two are kept.
     assert sorted(p.name for p in d.glob("*.eqx")) == [
-        "model_rung2_00040s.eqx",
-        "model_rung3_00160s.eqx",
+        "model_rung2_00020s.eqx",
+        "model_rung4_00160s.eqx",
     ]
     lines = (d / "metrics.jsonl").read_text().splitlines()
     assert len(lines) == len(wb.logged) and "sim_cpu_s" in json.loads(lines[0])
@@ -220,7 +220,7 @@ def test_final_opponents_only_at_last_rung():
         final_opponents=("bridge",),
     )
     optuna.create_study(direction="maximize").optimize(obj, n_trials=1)
-    assert seen == [("one_ply",), ("one_ply",), ("one_ply", "bridge")]
+    assert seen == [("one_ply",)] * 3 + [("one_ply", "bridge")]
 
 
 def test_hexlib_anchors():
@@ -236,3 +236,34 @@ def test_hexlib_anchors():
     assert 0.0 <= s["strong7"] <= 1.0 and set(s) == {"one_ply", "strong7", "mean"}
     with pytest.raises(ValueError):
         hexlib_match(rand, 7, "strong5", 4)
+
+
+def test_eval_functions_are_compiled_once():
+    from hex_rl.hpo.evaluate import _search_fn
+
+    env = make_env(5)
+    a = Network(5, channels=8, num_blocks=1, key=jax.random.PRNGKey(0))
+    b = Network(5, channels=8, num_blocks=1, key=jax.random.PRNGKey(1))
+    play_match(
+        env, make_search_act(a, env, 2), opponent("random", 5), 4, jax.random.PRNGKey(0)
+    )
+    n = (
+        _search_fn(5, 2, False)._cached_size()
+        if hasattr(_search_fn(5, 2, False), "_cached_size")
+        else None
+    )
+    play_match(
+        env, make_search_act(b, env, 2), opponent("random", 5), 4, jax.random.PRNGKey(0)
+    )
+    assert _search_fn(5, 2, False) is _search_fn(5, 2, False)
+    assert opponent("random", 5) is opponent("random", 5)
+    if n is not None:
+        assert _search_fn(5, 2, False)._cached_size() == n
+
+
+def test_path_bridge_is_a_graded_anchor():
+    env = make_env(7)
+    key = jax.random.PRNGKey(0)
+    pb = opponent("path_bridge", 7)
+    assert play_match(env, pb, opponent("random", 7), 32, key) > 0.9
+    assert play_match(env, pb, opponent("one_ply", 7), 64, key) > 0.6

@@ -1,6 +1,6 @@
 """Start one ``hex_rl.hpo.run`` worker per GPU on a shared study and wait for them.
 
-    uv run --extra hpo --extra cuda python scripts/launch_hpo.py \\
+    uv run --extra hpo --extra cuda --extra hexlib python scripts/launch_hpo.py \\
         --study round1 --trials 300
 
 ``cost_model.json`` in the repo root is the MacBook Air M4 calibration and the
@@ -171,8 +171,10 @@ def main(argv=None) -> None:
     p.add_argument(
         "--workers-per-gpu",
         type=int,
-        default=1,
-        help="more than 1 packs small trials on one GPU (splits its memory)",
+        default=4,
+        help="trials run at once per GPU (splits its memory). Small 7x7 trials "
+        "leave a GPU mostly idle, so packing several is the main speed-up; raise "
+        "it while nvidia-smi shows spare utilisation and the CPU keeps up",
     )
     p.add_argument(
         "--cpu-workers",
