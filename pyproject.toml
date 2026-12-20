@@ -11,6 +11,7 @@ dependencies = [
     "equinox>=0.13.8",
     "ipykernel>=7.4.0",
     "jax>=0.12.1",
+    "jaxtyping>=0.3.11",
     "matplotlib>=3.11.2",
     "mctx>=0.0.71",
     "optax>=0.2.9",
