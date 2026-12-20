@@ -127,3 +127,21 @@ def test_objective_runs_to_budget_and_reports_rungs():
     assert t.state == optuna.trial.TrialState.COMPLETE
     assert t.value == 0.5
     assert sorted(t.intermediate_values) == [10, 40, 160]
+
+
+def test_knowledge_factors_scale_the_clock():
+    cm = CostModel(
+        a_move=1.0,
+        b_move=0.0,
+        a_train=1.0,
+        b_train=0.0,
+        feature_factor=1.5,
+        prune_factor=1.1,
+        knowledge_train_factor=2.0,
+    )
+    clock = SimClock(
+        cm, flops=1.0, budget_s=100.0, features=True, prune=True, aux=False
+    )
+    clock.add_selfplay(moves=1, batch=1, sims=1)
+    clock.add_train(steps=1, batch=1)
+    assert clock.seconds == pytest.approx(1.5 * 1.1 + 2.0)

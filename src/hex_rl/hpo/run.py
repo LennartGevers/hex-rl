@@ -75,7 +75,15 @@ def make_objective(
         def callback(iteration, model, metrics):
             if state["clock"] is None:
                 flops = forward_flops(model, env.observation_shape)
-                state["clock"] = SimClock(cost, flops, budget_s)
+                state["clock"] = SimClock(
+                    cost,
+                    flops,
+                    budget_s,
+                    features=getattr(cfg, "use_features", False),
+                    prune=getattr(cfg, "prune_dead_cells", False),
+                    aux=getattr(cfg, "aux_distance_weight", 0) > 0
+                    or getattr(cfg, "aux_chain_weight", 0) > 0,
+                )
                 trial.set_user_attr("flops_per_eval", flops)
             clock = state["clock"]
             clock.add_selfplay(steps, cfg.selfplay_batch, cfg.num_simulations)

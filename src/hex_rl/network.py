@@ -194,12 +194,26 @@ class Network(eqx.Module):
     def __call__(
         self, obs: Shaped[Array, "n n c"]
     ) -> tuple[Float[Array, " a"], Float[Array, ""]]:
+        return self.heads(self.trunk(obs))
+
+    def trunk(self, obs: Shaped[Array, "n n c"]) -> Float[Array, "c n n"]:
+        """Shared body: stem + residual blocks (for auxiliary heads)."""
         # pgx gives bool, channels-last; Equinox convs want float, channels-first.
         x = jnp.transpose(obs.astype(jnp.float32), (2, 0, 1))
         x = _conv(self.stem, x)
         for block in self.blocks:
             x = block(x)
+        return x
+
+    def heads(
+        self, x: Float[Array, "c n n"]
+    ) -> tuple[Float[Array, " a"], Float[Array, ""]]:
         return self.actor(x), self.critic(x)
+
+    @staticmethod
+    def cells(x: Float[Array, "c n n"]) -> Float[Array, "t c"]:
+        """Trunk output as one feature vector per cell, in action order."""
+        return x.reshape(x.shape[0], -1).T
 
 
 NETWORK_KINDS = ("resnet", "transformer")
