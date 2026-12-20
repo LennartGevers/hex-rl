@@ -77,3 +77,15 @@ def test_greedy_act_masks_occupied_cells_and_swap():
     vec.step(torch.tensor([0, 1, 2]), absolute=True)  # move 2: pgx would allow the swap here
     cells = vec.absolute(agent.act(vec.observe()))
     assert cells.tolist() == [1, 0, 0]
+
+
+def test_greedy_act_with_the_real_network():
+    """An untrained hex_rl.network.Network plays full 7 x 7 games through the adapter."""
+    from hex_rl.hexlib_adapter import make_greedy_act
+    from hex_rl.network import Network
+
+    n = 7
+    net = Network(n, channels=16, num_blocks=1, key=jax.random.PRNGKey(0))
+    agent = JaxAgent(make_greedy_act(net), n)
+    cfg = HexConfig(size=n)
+    assert 0.0 <= win_rate(cfg, agent, make_agent("random", cfg), 20, seed=0) <= 1.0
