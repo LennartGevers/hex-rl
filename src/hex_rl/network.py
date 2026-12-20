@@ -1,42 +1,183 @@
+"""Policy/value network for pgx Hex, written in Equinox.
+
+The network is an AlphaZero-style ResNet:
+
+    observation -> stem conv -> N residual blocks -> policy head / value head
+
+Input is a single, unbatched pgx-style Hex observation of shape ``(n, n, 4)``,
+with ``n = BOARD_SIZE = 7`` by default
+(channels last, as pgx returns it). Use ``jax.vmap`` for batches.
+
+Outputs:
+    * policy logits of shape ``(n * n + 1,)``: one per cell plus the swap move,
+      in pgx action order (pgx ``hex`` has ``num_actions == n * n + 1``).
+      Logits are NOT masked; pass ``state.legal_action_mask`` to mctx, which
+      masks invalid actions itself.
+    * a scalar value in ``[-1, 1]`` from the point of view of the player to move.
+
+Width (``channels``) and depth (``num_blocks``) plus the head sizes are
+constructor arguments so a hyperparameter search can vary them.
+"""
+
 import equinox as eqx
 import jax
 import jax.numpy as jnp
-from jaxtyping import Array, Float
+from jaxtyping import Array, Float, PRNGKeyArray, Shaped
+
+# pgx Hex observation has 4 feature planes per cell.
+PGX_HEX_CHANNELS = 4
+
+# Project board size, decided 2026-12-20. Note: stock pgx Hex only runs at 11x11,
+# so 7x7 training needs a patched or custom env producing (7, 7, 4) observations.
+BOARD_SIZE = 7
+
+
+def _norm(channels: int, groups: int) -> eqx.nn.GroupNorm:
+    # GUESS: GroupNorm instead of BatchNorm. BatchNorm in Equinox needs explicit
+    # state threading through vmap/mctx, which is awkward for search. GroupNorm is
+    # stateless and behaves the same at train and inference time.
+    return eqx.nn.GroupNorm(groups=min(groups, channels), channels=channels)
 
 
 class ResNetBlock(eqx.Module):
-    ...
+    """Pre-activation residual block: (norm -> relu -> conv3x3) x 2 + skip."""
 
-class ConvolutionalLayer(eqx.Module):
-    layers: list
+    norm1: eqx.nn.GroupNorm
+    conv1: eqx.nn.Conv2d
+    norm2: eqx.nn.GroupNorm
+    conv2: eqx.nn.Conv2d
 
-    def __init__(self, key):
-        key1, key2, key3, key4 = jax.random.split(key, 4)
-        # Standard CNN setup: convolutional layer, followed by flattening,
-        # with a small MLP on top.
-        self.layers = [
-            eqx.nn.Conv2d(1, 3, kernel_size=4, key=key1),
-            eqx.nn.MaxPool2d(kernel_size=2),
-            jax.nn.relu,
-            jnp.ravel,
-            eqx.nn.Linear(1728, 512, key=key2),
-            jax.nn.sigmoid,
-            eqx.nn.Linear(512, 64, key=key3),
-            jax.nn.relu,
-            eqx.nn.Linear(64, 10, key=key4),
-            jax.nn.log_softmax,
-        ]
+    def __init__(self, channels: int, *, norm_groups: int = 8, key: PRNGKeyArray):
+        k1, k2 = jax.random.split(key)
+        self.norm1 = _norm(channels, norm_groups)
+        self.conv1 = eqx.nn.Conv2d(channels, channels, 3, padding=1, key=k1)
+        self.norm2 = _norm(channels, norm_groups)
+        self.conv2 = eqx.nn.Conv2d(channels, channels, 3, padding=1, key=k2)
 
-    def __call__(self, x: Float[Array, "1 28 28"]) -> Float[Array, 10]:
-        for layer in self.layers:
-            x = layer(x)
-        return x
+    def __call__(self, x: Float[Array, "c n n"]) -> Float[Array, "c n n"]:
+        y = self.conv1(jax.nn.relu(self.norm1(x)))
+        y = self.conv2(jax.nn.relu(self.norm2(y)))
+        return x + y
+
 
 class ActorHead(eqx.Module):
-    ...
+    """Policy head: 1x1 conv -> flatten -> linear to n*n + 1 logits (incl. swap)."""
+
+    norm: eqx.nn.GroupNorm
+    conv: eqx.nn.Conv2d
+    linear: eqx.nn.Linear
+
+    def __init__(
+        self,
+        channels: int,
+        board_size: int,
+        *,
+        head_channels: int = 2,
+        norm_groups: int = 8,
+        key: PRNGKeyArray,
+    ):
+        k1, k2 = jax.random.split(key)
+        self.norm = _norm(channels, norm_groups)
+        self.conv = eqx.nn.Conv2d(channels, head_channels, 1, key=k1)
+        # GUESS: a dense layer over the whole board (AlphaZero style). It ties the
+        # network to one board size; a fully convolutional head would not.
+        self.linear = eqx.nn.Linear(
+            head_channels * board_size * board_size,
+            board_size * board_size + 1,
+            key=k2,
+        )
+
+    def __call__(self, x: Float[Array, "c n n"]) -> Float[Array, " a"]:
+        y = self.conv(jax.nn.relu(self.norm(x)))
+        return self.linear(jnp.ravel(jax.nn.relu(y)))
+
 
 class CriticHead(eqx.Module):
-    ...
+    """Value head: 1x1 conv -> flatten -> MLP -> tanh scalar."""
+
+    norm: eqx.nn.GroupNorm
+    conv: eqx.nn.Conv2d
+    hidden: eqx.nn.Linear
+    out: eqx.nn.Linear
+
+    def __init__(
+        self,
+        channels: int,
+        board_size: int,
+        *,
+        hidden_size: int = 64,
+        norm_groups: int = 8,
+        key: PRNGKeyArray,
+    ):
+        k1, k2, k3 = jax.random.split(key, 3)
+        self.norm = _norm(channels, norm_groups)
+        self.conv = eqx.nn.Conv2d(channels, 1, 1, key=k1)
+        self.hidden = eqx.nn.Linear(board_size * board_size, hidden_size, key=k2)
+        self.out = eqx.nn.Linear(hidden_size, "scalar", key=k3)
+
+    def __call__(self, x: Float[Array, "c n n"]) -> Float[Array, ""]:
+        y = self.conv(jax.nn.relu(self.norm(x)))
+        y = jax.nn.relu(self.hidden(jnp.ravel(jax.nn.relu(y))))
+        return jnp.tanh(self.out(y))
+
 
 class Network(eqx.Module):
-    ...
+    """ResNet policy/value network for pgx Hex.
+
+    Defaults are a GUESS at a "small" net for 7x7: 64 channels, 6 blocks
+    (about 0.46M parameters). Tune via hyperparameter search.
+    """
+
+    board_size: int = eqx.field(static=True)
+    stem: eqx.nn.Conv2d
+    blocks: tuple[ResNetBlock, ...]
+    actor: ActorHead
+    critic: CriticHead
+
+    def __init__(
+        self,
+        board_size: int = BOARD_SIZE,
+        *,
+        channels: int = 64,
+        num_blocks: int = 6,
+        in_channels: int = PGX_HEX_CHANNELS,
+        policy_head_channels: int = 2,
+        value_hidden_size: int = 64,
+        norm_groups: int = 8,
+        key: PRNGKeyArray,
+    ):
+        k_stem, k_blocks, k_actor, k_critic = jax.random.split(key, 4)
+        self.board_size = board_size
+        self.stem = eqx.nn.Conv2d(in_channels, channels, 3, padding=1, key=k_stem)
+        self.blocks = tuple(
+            ResNetBlock(channels, norm_groups=norm_groups, key=k)
+            for k in jax.random.split(k_blocks, num_blocks)
+        )
+        self.actor = ActorHead(
+            channels,
+            board_size,
+            head_channels=policy_head_channels,
+            norm_groups=norm_groups,
+            key=k_actor,
+        )
+        self.critic = CriticHead(
+            channels,
+            board_size,
+            hidden_size=value_hidden_size,
+            norm_groups=norm_groups,
+            key=k_critic,
+        )
+
+    @property
+    def num_actions(self) -> int:
+        return self.board_size * self.board_size + 1
+
+    def __call__(
+        self, obs: Shaped[Array, "n n c"]
+    ) -> tuple[Float[Array, " a"], Float[Array, ""]]:
+        # pgx gives bool, channels-last; Equinox convs want float, channels-first.
+        x = jnp.transpose(obs.astype(jnp.float32), (2, 0, 1))
+        x = self.stem(x)
+        for block in self.blocks:
+            x = block(x)
+        return self.actor(x), self.critic(x)
