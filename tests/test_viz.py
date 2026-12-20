@@ -46,3 +46,23 @@ def test_animate_list_and_stacked():
     assert html.count("<svg") == len(game)
     stacked = jax.tree.map(lambda *a: np.stack(a), *game)
     assert animate(stacked).data.count("<svg") == len(game)
+
+
+@pytest.mark.parametrize("size,seed", [(5, 0), (7, 1), (7, 5), (9, 3)])
+def test_winning_path_connects_edges(size, seed):
+    from hex_rl.viz import winning_path
+
+    stones = stone_board(play_random_game(size, seed)[-1])
+    colour, path = winning_path(stones)
+    axis = 0 if colour > 0 else 1
+    assert path[0][axis] == 0 and path[-1][axis] == size - 1
+    assert all(stones[rc] == colour for rc in path)
+    for (r0, c0), (r1, c1) in zip(path, path[1:]):
+        assert (r1 - r0, c1 - c0) in {(0, -1), (1, -1), (-1, 0), (1, 0), (-1, 1), (0, 1)}
+
+
+def test_styles():
+    end = play_random_game(5, 0)[-1]
+    neon, grey = render(end).tostring(), render(end, style="grey").tostring()
+    assert "filter" in neon and "#00f0ff" in neon
+    assert "filter" not in grey and "#00f0ff" not in grey

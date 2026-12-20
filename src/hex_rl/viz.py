@@ -1,4 +1,4 @@
-"""Greyscale dark-mode SVG rendering of pgx Hex states.
+"""Dark-mode SVG rendering of pgx Hex states, neon (default) or greyscale.
 
 ``render(state)`` returns an :class:`svgwrite.Drawing` of one position;
 ``animate(states)`` bundles a game into a scrubbable HTML player for Jupyter.
@@ -8,15 +8,18 @@ Board layout matches pgx (and ``hex_rl.hex_env``): cell ``i`` is row
 The first player (pgx colour 0, "black") connects top and bottom, the second
 player (colour 1, "white") connects left and right.
 
-Everything sits in a narrow dark band; detail is carried by fine bright lines.
+The board sits in a narrow dark band; detail is carried by fine lines. With
+``style="neon"`` the accents are cyan / magenta / yellow with a soft glow; with
+``style="grey"`` everything stays greyscale.
 
 * **empty cell**       -- recessed near-black hexagon
-* **first player**     -- solid light disc; its goal edges (top, bottom) are a
-  solid bright band
-* **second player**    -- thin bright ring; its goal edges (left, right) are a
-  dashed line
-* **last move**        -- small dot in the stone
-* **winning chain**    -- fine inner ring on each stone of the connecting group
+* **first player**     -- filled disc (cyan rim); its goal edges (top, bottom)
+  are a solid band
+* **second player**    -- thin ring (magenta); its goal edges (left, right) are
+  a dashed line
+* **last move**        -- small dot in the stone (yellow)
+* **winning path**     -- glowing line from one goal edge through the stones to
+  the other
 * **heat** (optional)  -- per-cell greyscale fill, e.g. MCTS visit counts or
   policy probabilities
 
@@ -31,6 +34,7 @@ from __future__ import annotations
 import math
 import uuid
 from collections.abc import Iterable, Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
@@ -185,6 +189,60 @@ def _action_cell(action: int | None, n: int) -> tuple[int, int] | None:
     return divmod(int(action), n)
 
 
+@dataclass(frozen=True)
+class Style:
+    """Colours for :func:`render`. ``p1`` is the first player (top-bottom),
+    ``p2`` the second (left-right). ``glow`` adds a soft blur halo to accents."""
+
+    p1_edge: str
+    p1_fill: str
+    p1_rim: str
+    p2_edge: str
+    p2_rim: str
+    path: tuple[str, str]       # winning line colour for (p1, p2)
+    last: str                   # last-move dot
+    glow: bool
+
+
+GREY = Style(p1_edge=BRIGHT, p1_fill=STONE, p1_rim=BRIGHT, p2_edge=LINE, p2_rim=BRIGHT,
+             path=(BG, BRIGHT), last=BG, glow=False)
+
+# Cyberpunk: the same dark board, with neon cyan / magenta accents and a glow.
+CYAN = "#00f0ff"
+MAGENTA = "#ff2bd6"
+YELLOW = "#f8ff3a"
+NEON = Style(p1_edge=CYAN, p1_fill="#0b3a44", p1_rim=CYAN, p2_edge=MAGENTA, p2_rim=MAGENTA,
+             path=(CYAN, MAGENTA), last=YELLOW, glow=True)
+
+STYLES = {"neon": NEON, "grey": GREY}
+
+
+def winning_path(stones: np.ndarray) -> tuple[int, list[tuple[int, int]]]:
+    """``(colour, cells)``: a shortest edge-to-edge path through the winning
+    group, in order, or ``(0, [])`` if nobody has won."""
+    colour, chain = winning_chain(stones)
+    if not colour:
+        return 0, []
+    n = stones.shape[0]
+    axis = 0 if colour > 0 else 1          # top-bottom uses rows, left-right columns
+    frontier = sorted(rc for rc in chain if rc[axis] == 0)
+    prev: dict[tuple[int, int], tuple[int, int] | None] = {rc: None for rc in frontier}
+    while frontier:
+        nxt = []
+        for rc in frontier:
+            if rc[axis] == n - 1:
+                path = [rc]
+                while prev[path[-1]] is not None:
+                    path.append(prev[path[-1]])
+                return colour, path[::-1]
+            for nb in _neighbours(*rc, n):
+                if nb in chain and nb not in prev:
+                    prev[nb] = rc
+                    nxt.append(nb)
+        frontier = nxt
+    return colour, []  # unreachable: the chain touches both edges
+
+
 def render(
     state: Any,
     *,
@@ -194,8 +252,9 @@ def render(
     heat: Any = None,
     coords: bool = True,
     caption: bool = True,
+    style: str | Style = "neon",
 ) -> svgwrite.Drawing:
-    """Draw a Hex position as a greyscale dark-mode SVG.
+    """Draw a Hex position as a dark-mode SVG.
 
     ``state``        pgx Hex ``State`` (any board size), or its inner ``GameState``.
     ``index``        game to draw from a batched state.
@@ -206,7 +265,10 @@ def render(
                      Handy for MCTS visit counts or policy probabilities.
     ``coords``       column letters and row numbers around the board.
     ``caption``      a status line below the board.
+    ``style``        ``"neon"`` (cyan / magenta accents with glow), ``"grey"``
+                     (plain greyscale), or a :class:`Style`.
     """
+    st = STYLES[style] if isinstance(style, str) else style
     stones = stone_board(state, index)
     n = stones.shape[0]
     g = _Geom(n, cell, coords)
@@ -215,9 +277,12 @@ def render(
 
     dwg = svgwrite.Drawing(size=(f"{width:.0f}px", f"{height:.0f}px"))
     dwg.viewbox(0, 0, width, height)
+    # Ids are unique per drawing: in animate() most frames are display:none, and
+    # a filter referenced from a hidden <svg> would not render.
+    glow = _glow_filter(dwg, cell) if st.glow else None
     dwg.add(dwg.rect((0, 0), (width, height), fill=BG))
 
-    _edges(dwg, g, cell)
+    _edges(dwg, g, cell, st, glow)
 
     heat_grid = None if heat is None else _heat_grid(heat, n)
     for r in range(n):
@@ -227,10 +292,10 @@ def render(
                 fill = _heat_colour(heat_grid[r, c])
             dwg.add(dwg.polygon(g.hexagon(r, c), fill=fill, stroke=GRID, stroke_width=0.8))
 
-    winner, chain = winning_chain(stones)
-    _stones(dwg, g, stones, cell)
-    _chain(dwg, g, chain, winner, cell)
-    _last_move(dwg, g, stones, _action_cell(last_action, n), cell)
+    winner, path = winning_path(stones)
+    _stones(dwg, g, stones, cell, st)
+    _path(dwg, g, path, winner, cell, st, glow)
+    _last_move(dwg, g, stones, _action_cell(last_action, n), cell, st, glow)
     if coords:
         _coords(dwg, g, cell)
     if caption:
@@ -238,49 +303,80 @@ def render(
     return dwg
 
 
-def _edges(dwg: svgwrite.Drawing, g: _Geom, cell: int) -> None:
+def _glow_filter(dwg: svgwrite.Drawing, cell: int) -> str:
+    fid = "glow" + uuid.uuid4().hex[:8]
+    f = dwg.defs.add(dwg.filter(id=fid, start=("-50%", "-50%"), size=("200%", "200%")))
+    f.feGaussianBlur(in_="SourceGraphic", stdDeviation=cell * 0.09, result="blur")
+    f.feMerge(["blur", "blur", "SourceGraphic"])
+    return f"url(#{fid})"
+
+
+def _glowing(el, glow: str | None):
+    if glow:
+        el["filter"] = glow
+    return el
+
+
+def _edges(dwg: svgwrite.Drawing, g: _Geom, cell: int, st: Style, glow: str | None) -> None:
     top, bottom, left, right = g.edges()
-    # First player (top-bottom): solid bright band. Drawn before the cells, so
-    # only its outer half shows.
+    # First player (top-bottom): solid band. Drawn before the cells, so only
+    # its outer half shows.
     for pts in (top, bottom):
-        dwg.add(dwg.polyline(pts, fill="none", stroke=BRIGHT, stroke_width=cell * 0.16,
-                             stroke_linejoin="round", stroke_linecap="round"))
+        dwg.add(_glowing(dwg.polyline(pts, fill="none", stroke=st.p1_edge,
+                                      stroke_width=cell * 0.16, stroke_linejoin="round",
+                                      stroke_linecap="round"), glow))
     # Second player (left-right): dashed line just outside the board.
     for pts, side in ((left, -1), (right, 1)):
         off = [(x + side * cell * 0.12, y) for x, y in pts]
-        line = dwg.polyline(off, fill="none", stroke=LINE, stroke_width=1.2,
+        line = dwg.polyline(off, fill="none", stroke=st.p2_edge, stroke_width=1.4,
                             stroke_linejoin="round")
         line["stroke-dasharray"] = f"{cell * 0.12:.1f},{cell * 0.08:.1f}"
-        dwg.add(line)
+        dwg.add(_glowing(line, glow))
 
 
-def _stones(dwg: svgwrite.Drawing, g: _Geom, stones: np.ndarray, cell: int) -> None:
+def _stones(dwg: svgwrite.Drawing, g: _Geom, stones: np.ndarray, cell: int, st: Style) -> None:
     rad = cell * 0.33
     for (r, c), s in np.ndenumerate(stones):
         if s == 0:
             continue
         cx, cy = g.center(r, c)
         if s > 0:
-            dwg.add(dwg.circle((cx, cy), r=rad, fill=STONE, stroke=BRIGHT, stroke_width=1))
+            dwg.add(dwg.circle((cx, cy), r=rad, fill=st.p1_fill, stroke=st.p1_rim,
+                               stroke_width=1.2))
         else:
-            dwg.add(dwg.circle((cx, cy), r=rad, fill=BG, stroke=BRIGHT, stroke_width=1.4))
+            dwg.add(dwg.circle((cx, cy), r=rad, fill=BG, stroke=st.p2_rim, stroke_width=1.4))
 
 
-def _chain(dwg: svgwrite.Drawing, g: _Geom, chain: set[tuple[int, int]], winner: int,
-           cell: int) -> None:
-    # Winning stones get a fine inner ring: dark on the light discs, bright in the rings.
-    colour = BG if winner > 0 else BRIGHT
-    for r, c in chain:
-        dwg.add(dwg.circle(g.center(r, c), r=cell * 0.2, fill="none", stroke=colour,
-                           stroke_width=1.2))
+def _path(dwg: svgwrite.Drawing, g: _Geom, path: list[tuple[int, int]], winner: int,
+          cell: int, st: Style, glow: str | None) -> None:
+    """The connecting line: from one goal edge, through the stones' centres,
+    to the other goal edge."""
+    if not path:
+        return
+    pts = [g.center(*rc) for rc in path]
+    # Extend both ends out to the goal edges.
+    if winner > 0:
+        (x0, y0), (x1, y1) = pts[0], pts[-1]
+        pts = [(x0, y0 - g.R), *pts, (x1, y1 + g.R)]
+    else:
+        (x0, y0), (x1, y1) = pts[0], pts[-1]
+        pts = [(x0 - g.w / 2, y0), *pts, (x1 + g.w / 2, y1)]
+    colour = st.path[0 if winner > 0 else 1]
+    dwg.add(_glowing(dwg.polyline(pts, fill="none", stroke=colour, stroke_width=cell * 0.11,
+                                  stroke_linejoin="round", stroke_linecap="round"), glow))
+    if st.glow:   # bright core
+        dwg.add(dwg.polyline(pts, fill="none", stroke="#ffffff", stroke_width=cell * 0.035,
+                             stroke_linejoin="round", stroke_linecap="round",
+                             stroke_opacity=0.85))
 
 
-def _last_move(dwg, g: _Geom, stones: np.ndarray, rc: tuple[int, int] | None, cell: int) -> None:
+def _last_move(dwg, g: _Geom, stones: np.ndarray, rc: tuple[int, int] | None, cell: int,
+               st: Style, glow: str | None) -> None:
     if rc is None or stones[rc] == 0:
         return
     cx, cy = g.center(*rc)
-    fill = BG if stones[rc] > 0 else BRIGHT
-    dwg.add(dwg.circle((cx, cy), r=cell * 0.08, fill=fill))
+    fill = st.last if st.glow else (BG if stones[rc] > 0 else BRIGHT)
+    dwg.add(_glowing(dwg.circle((cx, cy), r=cell * 0.08, fill=fill), glow))
 
 
 def _coords(dwg: svgwrite.Drawing, g: _Geom, cell: int) -> None:
@@ -353,6 +449,7 @@ def animate(
     fps: float = 2.0,
     heats: Sequence[Any] | None = None,
     trim: bool = True,
+    style: str | Style = "neon",
 ):
     """Bundle a Hex game into one self-contained, scrubbable SVG animation for
     a notebook.
@@ -360,7 +457,8 @@ def animate(
     ``states`` is a list of pgx Hex states (single or batched, pick the game with
     ``index``), or one state stacked along a leading time axis as ``lax.scan``
     returns it: board shape ``(T, cells)`` or ``(T, batch, cells)``.
-    ``heats`` optionally gives one heat array per frame (see :func:`render`).
+    ``heats`` optionally gives one heat array per frame, ``style`` the look
+    (see :func:`render`).
     With ``trim``, frames after the game ended (pgx auto-reset) are dropped.
 
     The last move of each frame is found by diffing consecutive boards.
@@ -389,7 +487,7 @@ def animate(
             new = np.flatnonzero((boards[t - 1].reshape(-1) == 0) & (b.reshape(-1) != 0))
             last = int(new[0]) if new.size == 1 else None
         heat = None if heats is None else heats[t]
-        frames.append(render(s, cell=cell, last_action=last, heat=heat).tostring())
+        frames.append(render(s, cell=cell, last_action=last, heat=heat, style=style).tostring())
 
     uid = "hex" + uuid.uuid4().hex[:8]
     last = len(frames) - 1
