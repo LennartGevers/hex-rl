@@ -3,8 +3,11 @@
     uv sync --extra hpo
     uv run python -m hex_rl.hpo.cost --out cost_model.json          # on the MacBook Air
     uv run python -m hex_rl.hpo.run --cost-model cost_model.json \\
-        --storage sqlite:///hpo.db --study round1 --trials 300          # on each GPU worker
+        --study round1 --trials 300 --wandb-project hex-rl           # on each GPU worker
 
+Data goes to ``runs/<study>/`` (see ``hex_rl.hpo.storage``): the Optuna study
+as a journal file, and per trial a folder with config.json, metrics.jsonl and
+the best few checkpoints. Curves go to W&B when ``--wandb-project`` is set.
 Several workers (processes, GPUs) can share one study through the storage.
 Pin a worker to a GPU with CUDA_VISIBLE_DEVICES; to pack several small
 trials on one 4090, start several workers with
@@ -24,9 +27,12 @@ Each trial:
 import argparse
 import dataclasses
 import json
+import time
+from pathlib import Path
 
 from hex_rl.hpo import space
 from hex_rl.hpo.cost import CostModel, SimClock, forward_flops
+from hex_rl.hpo.storage import TrialStore, WandbLogger, make_storage
 
 RUNGS = (1 / 16, 1 / 4, 1.0)  # fractions of the budget where trials are scored
 
@@ -48,7 +54,16 @@ def make_objective(
     final_opponents=(),
     train_api=None,
     scorer=None,
+    run_dir: str | Path | None = None,
+    keep_checkpoints: int = 2,
+    wandb: WandbLogger | None = None,
 ):
+    """The Optuna objective.
+
+    ``run_dir`` (e.g. ``runs/round1``) turns on per-trial folders with config,
+    metrics and the best ``keep_checkpoints`` checkpoints; ``wandb`` logs each
+    trial as one W&B run. Both are optional, so tests can run without them.
+    """
     import optuna
 
     from hex_rl.env import make_env
@@ -72,6 +87,26 @@ def make_objective(
         env = make_env(cfg.board_size)
         steps = cfg.selfplay_steps or 2 * (cfg.board_size**2 + 1)
         state = {"clock": None, "rung": 0, "last_train_steps": 0, "score": 0.0}
+        store = TrialStore(run_dir, trial.number, keep_checkpoints) if run_dir else None
+        logger = wandb or WandbLogger()
+        if store is not None:
+            store.save_config(cfg)
+            store.update_info(study=trial.study.study_name, params=trial.params)
+            trial.set_user_attr("run_dir", str(store.dir))
+        run_id = logger.start(
+            name=f"{trial.study.study_name}-t{trial.number:04d}",
+            config={
+                **dataclasses.asdict(cfg),
+                "trial": trial.number,
+                "params": trial.params,
+            },
+            out_dir=store.dir if store is not None else Path("."),
+        )
+        if run_id:
+            trial.set_user_attr("wandb_run_id", run_id)
+            if store is not None:
+                store.update_info(wandb_run_id=run_id)
+        wall0 = time.time()
 
         def callback(iteration, model, metrics):
             if state["clock"] is None:
@@ -91,6 +126,17 @@ def make_objective(
             ts = int(metrics.get("train_steps", 0))
             clock.add_train(ts - state["last_train_steps"], cfg.train_batch)
             state["last_train_steps"] = ts
+            wall = time.time() - wall0
+            record = {
+                **metrics,
+                "sim_cpu_s": clock.seconds,
+                "budget_fraction": clock.fraction,
+                "wall_s": wall,
+            }
+            if metrics.get("selfplay_s"):
+                record["moves_per_s"] = (
+                    steps * cfg.selfplay_batch / metrics["selfplay_s"]
+                )
             while state["rung"] < len(RUNGS) and clock.fraction >= RUNGS[state["rung"]]:
                 final = state["rung"] == len(RUNGS) - 1
                 # The final rung adds the stronger (slower) anchors.
@@ -110,14 +156,61 @@ def make_objective(
                 trial.set_user_attr(f"score_at_{step}s", s)
                 trial.set_user_attr("games_at_" + str(step), metrics.get("games"))
                 state["rung"] += 1
+                record["score"] = s["mean"]
+                record["rung"] = state["rung"]
+                record.update(
+                    {f"score/{k}": v for k, v in s.items() if isinstance(v, float)}
+                )
+                if store is not None:
+                    name = f"model_rung{state['rung']}_{step:05d}s.eqx"
+                    store.save_checkpoint(model, name, s["mean"])
+                    store.update_info(score=s["mean"], rung=state["rung"])
+                logger.summary(score=s["mean"], rung=state["rung"])
                 if state["rung"] < len(RUNGS) and trial.should_prune():
+                    _log(record, iteration)
                     raise optuna.TrialPruned()
+            _log(record, iteration)
             return clock.done
 
-        train(cfg, callback=callback, verbose=False)
+        def _log(record, iteration):
+            if store is not None:
+                store.log(record)
+            logger.log(record, step=iteration)
+
+        status = "FAIL"
+        try:
+            train(cfg, callback=callback, verbose=False)
+            status = "COMPLETE"
+        except optuna.TrialPruned:
+            status = "PRUNED"
+            raise
+        finally:
+            if store is not None:
+                store.update_info(
+                    state=status, score=state["score"], wall_s=time.time() - wall0
+                )
+            logger.finish(status)
         return state["score"]
 
     return objective
+
+
+def _final_opponents(spec: str) -> tuple[str, ...]:
+    """Parse --final-opponents; drop hexlib anchors (with a warning) if torch
+    is missing, so a worker without the hexlib extra still runs."""
+    from hex_rl.hpo.evaluate import JAX_OPPONENTS
+
+    names = tuple(o for o in spec.split(",") if o)
+    if any(n not in JAX_OPPONENTS for n in names):
+        try:
+            import torch  # noqa: F401
+        except ImportError:
+            print(
+                f"WARNING: --final-opponents {spec} needs torch (`uv sync --extra hexlib`);"
+                " scoring the final rung without them"
+            )
+            names = tuple(n for n in names if n in JAX_OPPONENTS)
+    return names
 
 
 def main(argv=None) -> None:
@@ -127,8 +220,26 @@ def main(argv=None) -> None:
         description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
     )
     p.add_argument("--cost-model", required=True, help="JSON from hex_rl.hpo.cost")
-    p.add_argument("--storage", default="sqlite:///hpo.db")
     p.add_argument("--study", default="round1")
+    p.add_argument(
+        "--run-dir",
+        default="runs",
+        help="data root; the study's folder is <run-dir>/<study>",
+    )
+    p.add_argument(
+        "--storage",
+        default="",
+        help="Optuna storage (default <run-dir>/<study>/optuna.journal; "
+        "also sqlite:///x.db or a *.journal path)",
+    )
+    p.add_argument(
+        "--keep-checkpoints", type=int, default=2, help="best N kept per trial"
+    )
+    p.add_argument(
+        "--wandb-project", default="", help="W&B project; empty = no W&B logging"
+    )
+    p.add_argument("--wandb-entity", default="", help="W&B entity (team or user)")
+    p.add_argument("--wandb-tags", default="", help="comma-separated W&B tags")
     p.add_argument("--trials", type=int, default=100, help="trials for this worker")
     p.add_argument(
         "--budget-s",
@@ -151,10 +262,13 @@ def main(argv=None) -> None:
         help="JSON dict of fixed Config overrides (win over sampled values)",
     )
     args = p.parse_args(argv)
+    study_dir = Path(args.run_dir) / args.study
+    study_dir.mkdir(parents=True, exist_ok=True)
+    storage = make_storage(args.storage or str(study_dir / "optuna.journal"))
 
     study = optuna.create_study(
         study_name=args.study,
-        storage=args.storage,
+        storage=storage,
         load_if_exists=True,
         direction="maximize",
         sampler=optuna.samplers.TPESampler(
@@ -171,13 +285,42 @@ def main(argv=None) -> None:
         CostModel.load(args.cost_model),
         budget_s=args.budget_s,
         opponents=tuple(args.opponents.split(",")),
-        final_opponents=tuple(o for o in args.final_opponents.split(",") if o),
+        final_opponents=_final_opponents(args.final_opponents),
         eval_games=args.eval_games,
         eval_simulations=args.eval_simulations,
         base=json.loads(args.base),
+        run_dir=study_dir,
+        keep_checkpoints=args.keep_checkpoints,
+        wandb=WandbLogger(
+            args.wandb_project,
+            args.wandb_entity,
+            group=args.study,
+            tags=tuple(t for t in args.wandb_tags.split(",") if t),
+        ),
     )
     study.optimize(objective, n_trials=args.trials)
+    write_summary(study, study_dir)
     print("best", study.best_value, study.best_params)
+
+
+def write_summary(study, study_dir: Path) -> None:
+    """``<study_dir>/summary.json``: every finished trial, best first."""
+    import optuna
+
+    rows = [
+        {
+            "trial": t.number,
+            "state": t.state.name,
+            "value": t.value,
+            "params": t.params,
+            "run_dir": t.user_attrs.get("run_dir"),
+            "wandb_run_id": t.user_attrs.get("wandb_run_id"),
+        }
+        for t in study.get_trials(deepcopy=False)
+        if t.state != optuna.trial.TrialState.RUNNING
+    ]
+    rows.sort(key=lambda r: -1e9 if r["value"] is None else -r["value"])
+    (study_dir / "summary.json").write_text(json.dumps(rows, indent=2))
 
 
 if __name__ == "__main__":
