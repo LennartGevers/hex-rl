@@ -15,7 +15,7 @@ import numpy as np
 import optax
 
 from hex_rl.env import make_env
-from hex_rl.network import BOARD_SIZE, Network
+from hex_rl.network import BOARD_SIZE, Network, make_network
 from hex_rl.replay import ReplayBuffer, Sample
 from hex_rl.selfplay import batched_forward, make_selfplay, run_search, to_samples
 
@@ -38,9 +38,14 @@ class Config:
     learning_rate: float = 1e-3
     weight_decay: float = 1e-4
     value_loss_weight: float = 1.0
-    # network
-    channels: int = 64
-    num_blocks: int = 4
+    # network: "resnet" or "transformer"; only that kind's fields below are used
+    network: str = "resnet"
+    channels: int = 64  # resnet
+    num_blocks: int = 4  # resnet
+    d_model: int = 64  # transformer
+    num_layers: int = 4  # transformer
+    num_heads: int = 4  # transformer
+    mlp_ratio: int = 2  # transformer
     # evaluation / checkpoints
     eval_every: int = 10
     eval_games: int = 128
@@ -101,6 +106,22 @@ def make_eval_vs_random(env, num_games: int, num_simulations: int):
     return evaluate
 
 
+def build_network(cfg: Config, in_channels: int, key: jax.Array):
+    """The network selected by ``cfg.network``, with that kind's size fields."""
+    if cfg.network == "resnet":
+        kwargs = {"channels": cfg.channels, "num_blocks": cfg.num_blocks}
+    else:
+        kwargs = {
+            "d_model": cfg.d_model,
+            "num_layers": cfg.num_layers,
+            "num_heads": cfg.num_heads,
+            "mlp_ratio": cfg.mlp_ratio,
+        }
+    return make_network(
+        cfg.network, cfg.board_size, in_channels=in_channels, key=key, **kwargs
+    )
+
+
 def train(cfg: Config) -> Network:
     env = make_env(cfg.board_size)
     num_actions = env.num_actions
@@ -109,13 +130,7 @@ def train(cfg: Config) -> Network:
 
     key = jax.random.PRNGKey(cfg.seed)
     key, init_key = jax.random.split(key)
-    model = Network(
-        cfg.board_size,
-        channels=cfg.channels,
-        num_blocks=cfg.num_blocks,
-        in_channels=obs_shape[-1],
-        key=init_key,
-    )
+    model = build_network(cfg, obs_shape[-1], init_key)
     assert model.num_actions == num_actions
     optimizer = optax.adamw(cfg.learning_rate, weight_decay=cfg.weight_decay)
     opt_state = optimizer.init(eqx.filter(model, eqx.is_array))

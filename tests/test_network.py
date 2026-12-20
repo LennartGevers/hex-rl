@@ -84,3 +84,12 @@ def test_network_is_differentiable(key):
     grads = grad_fn(net)
     leaves = jax.tree_util.tree_leaves(eqx.filter(grads, eqx.is_array))
     assert leaves and all(jnp.all(jnp.isfinite(g)) for g in leaves)
+
+
+@pytest.mark.parametrize("kernel,padding", [(3, 1), (1, 0)])
+def test_nhwc_conv_matches_equinox(key, kernel, padding):
+    from hex_rl.network import _conv
+
+    conv = eqx.nn.Conv2d(4, 8, kernel, padding=padding, key=key)
+    x = jax.random.normal(key, (4, 7, 7))
+    assert jnp.allclose(_conv(conv, x), conv(x), atol=1e-5)

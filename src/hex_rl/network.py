@@ -32,6 +32,25 @@ PGX_HEX_CHANNELS = 4
 BOARD_SIZE = 7
 
 
+def _conv(conv: eqx.nn.Conv2d, x: Float[Array, "c n n"]) -> Float[Array, "o n n"]:
+    """Apply an ``eqx.nn.Conv2d`` (stride 1) through an NHWC convolution.
+
+    Same parameters and result as ``conv(x)``, but XLA:CPU runs NCHW
+    convolutions inside loops (``lax.scan`` / ``while``, i.e. inside mctx
+    search) on a very slow path: measured ~100x slower than NHWC on a 4-core
+    CPU, 2026-12-20. Channels-last avoids that; the transposes are cheap.
+    """
+    y = jax.lax.conv_general_dilated(
+        jnp.transpose(x, (1, 2, 0))[None],
+        jnp.transpose(conv.weight, (2, 3, 1, 0)),
+        window_strides=(1, 1),
+        padding=conv.padding,
+        dimension_numbers=("NHWC", "HWIO", "NHWC"),
+    )[0]
+    y = jnp.transpose(y, (2, 0, 1))
+    return y if conv.bias is None else y + conv.bias
+
+
 def _norm(channels: int, groups: int) -> eqx.nn.GroupNorm:
     # GUESS: GroupNorm instead of BatchNorm. BatchNorm in Equinox needs explicit
     # state threading through vmap/mctx, which is awkward for search. GroupNorm is
@@ -55,8 +74,8 @@ class ResNetBlock(eqx.Module):
         self.conv2 = eqx.nn.Conv2d(channels, channels, 3, padding=1, key=k2)
 
     def __call__(self, x: Float[Array, "c n n"]) -> Float[Array, "c n n"]:
-        y = self.conv1(jax.nn.relu(self.norm1(x)))
-        y = self.conv2(jax.nn.relu(self.norm2(y)))
+        y = _conv(self.conv1, jax.nn.relu(self.norm1(x)))
+        y = _conv(self.conv2, jax.nn.relu(self.norm2(y)))
         return x + y
 
 
@@ -88,7 +107,7 @@ class ActorHead(eqx.Module):
         )
 
     def __call__(self, x: Float[Array, "c n n"]) -> Float[Array, " a"]:
-        y = self.conv(jax.nn.relu(self.norm(x)))
+        y = _conv(self.conv, jax.nn.relu(self.norm(x)))
         return self.linear(jnp.ravel(jax.nn.relu(y)))
 
 
@@ -116,7 +135,7 @@ class CriticHead(eqx.Module):
         self.out = eqx.nn.Linear(hidden_size, "scalar", key=k3)
 
     def __call__(self, x: Float[Array, "c n n"]) -> Float[Array, ""]:
-        y = self.conv(jax.nn.relu(self.norm(x)))
+        y = _conv(self.conv, jax.nn.relu(self.norm(x)))
         y = jax.nn.relu(self.hidden(jnp.ravel(jax.nn.relu(y))))
         return jnp.tanh(self.out(y))
 
@@ -177,7 +196,36 @@ class Network(eqx.Module):
     ) -> tuple[Float[Array, " a"], Float[Array, ""]]:
         # pgx gives bool, channels-last; Equinox convs want float, channels-first.
         x = jnp.transpose(obs.astype(jnp.float32), (2, 0, 1))
-        x = self.stem(x)
+        x = _conv(self.stem, x)
         for block in self.blocks:
             x = block(x)
         return self.actor(x), self.critic(x)
+
+
+NETWORK_KINDS = ("resnet", "transformer")
+
+
+def make_network(
+    kind: str = "resnet",
+    board_size: int = BOARD_SIZE,
+    *,
+    in_channels: int = PGX_HEX_CHANNELS,
+    key: PRNGKeyArray,
+    **kwargs,
+) -> eqx.Module:
+    """Build a policy/value network by name, for config files and HPO.
+
+    ``kind="resnet"`` -> :class:`Network` (kwargs: ``channels``, ``num_blocks``, ...).
+    ``kind="transformer"`` -> :class:`hex_rl.transformer.TransformerNetwork`
+    (kwargs: ``d_model``, ``num_layers``, ``num_heads``, ``mlp_ratio``, ...).
+    Both take an ``(n, n, c)`` observation and return ``(logits, value)``.
+    """
+    if kind == "resnet":
+        return Network(board_size, in_channels=in_channels, key=key, **kwargs)
+    if kind == "transformer":
+        from hex_rl.transformer import TransformerNetwork
+
+        return TransformerNetwork(
+            board_size, in_channels=in_channels, key=key, **kwargs
+        )
+    raise ValueError(f"unknown network {kind!r}; expected one of {NETWORK_KINDS}")
