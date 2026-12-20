@@ -85,3 +85,79 @@ def test_train_smoke(tmp_path):
     )
     train(cfg)
     assert len(list(tmp_path.glob("*.eqx"))) == 1
+
+
+def _tiny(**kw):
+    base = {
+        "board_size": 3,
+        "iterations": 3,
+        "selfplay_batch": 8,
+        "num_simulations": 4,
+        "min_buffer": 1,
+        "train_batch": 16,
+        "train_steps_per_iter": 2,
+        "channels": 8,
+        "num_blocks": 1,
+        "eval_every": 2,
+        "eval_games": 8,
+        "eval_simulations": 4,
+    }
+    base.update(kw)
+    return Config(**base)
+
+
+def test_train_returns_result_and_reloads(tmp_path):
+    import equinox as eqx
+
+    import hex_rl
+
+    result = hex_rl.train(_tiny(), checkpoint_dir=str(tmp_path), verbose=False)
+    assert isinstance(result, hex_rl.TrainResult)
+    assert [h["iteration"] for h in result.history] == [1, 2, 3]
+    assert [h["iteration"] for h in result.evals] == [2, 3]
+    assert 0.0 <= result.final_win_rate <= 1.0
+    assert "loss" in result.history[-1]
+    assert len(result.checkpoints) == 2 and all(p.exists() for p in result.checkpoints)
+    assert hex_rl.Config.load(tmp_path / "config.json") == result.config
+    loaded = hex_rl.load_checkpoint(result.checkpoints[-1])
+    assert eqx.tree_equal(
+        eqx.filter(loaded, eqx.is_array), eqx.filter(result.model, eqx.is_array)
+    )
+
+
+def test_train_callback_stops_and_no_checkpoints(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    seen = []
+
+    def cb(it, model, metrics):
+        seen.append(metrics["iteration"])
+        return it == 1
+
+    result = train(_tiny().to_dict(), checkpoint_dir="", callback=cb, verbose=False)
+    assert seen == [1] and result.stopped_early and len(result.history) == 1
+    assert result.history[0]["train_steps"] == 2
+    assert result.checkpoints == [] and not any(tmp_path.iterdir())
+
+
+def test_time_budget_stops_and_evaluates():
+    result = train(
+        _tiny(iterations=50, time_budget_s=1e-9), checkpoint_dir="", verbose=False
+    )
+    assert len(result.history) == 1 and result.stopped_early
+    assert "win_rate" in result.history[0]
+
+
+def test_config_from_dict_rejects_typos():
+    import pytest
+
+    with pytest.raises(ValueError, match="num_simulation"):
+        Config.from_dict({"num_simulation": 8})
+
+
+def test_cli_parses_into_config():
+    from hex_rl.train import parse_args
+
+    cfg = parse_args(
+        ["--iterations", "3", "--checkpoint-dir", "", "--time-budget-s", "60"]
+    )
+    assert cfg == Config(iterations=3, checkpoint_dir="", time_budget_s=60.0)
