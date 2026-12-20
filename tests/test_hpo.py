@@ -1,0 +1,129 @@
+import dataclasses
+
+import jax
+import optuna
+import pytest
+
+from hex_rl.env import make_env
+from hex_rl.hpo import space
+from hex_rl.hpo.cost import CostModel, SimClock, forward_flops
+from hex_rl.hpo.evaluate import make_search_act, opponent, play_match
+from hex_rl.hpo.run import make_objective
+from hex_rl.network import Network
+
+
+def test_flops_grow_with_width():
+    env = make_env(7)
+    small = Network(7, channels=16, num_blocks=2, key=jax.random.PRNGKey(0))
+    big = Network(7, channels=64, num_blocks=2, key=jax.random.PRNGKey(0))
+    fs, fb = (
+        forward_flops(small, env.observation_shape),
+        forward_flops(big, env.observation_shape),
+    )
+    assert 0 < fs < fb
+
+
+def test_sim_clock():
+    cm = CostModel(a_move=0.01, b_move=1e-9, a_train=0.02, b_train=1e-9)
+    clock = SimClock(cm, flops=1e6, budget_s=10.0)
+    clock.add_selfplay(moves=10, batch=10, sims=9)  # 10 * (0.01 + 0.1) = 1.1
+    clock.add_train(steps=10, batch=100)  # 10 * (0.02 + 0.1) = 1.2
+    assert clock.seconds == pytest.approx(2.3)
+    assert not clock.done
+
+
+def test_space_only_returns_known_fields():
+    fields = {"num_simulations", "channels", "num_blocks", "learning_rate"}
+    trial = optuna.trial.FixedTrial(
+        {
+            "num_simulations": 8,
+            "selfplay_batch": 32,
+            "buffer_capacity": 10_000,
+            "min_buffer": 500,
+            "train_batch": 64,
+            "train_steps_per_iter": 10,
+            "learning_rate": 1e-3,
+            "weight_decay": 1e-4,
+            "value_loss_weight": 1.0,
+            "channels": 32,
+            "num_blocks": 3,
+        }
+    )
+    out = space.suggest(trial, fields)
+    assert set(out) == fields
+
+
+def test_play_match_one_ply_beats_random():
+    env = make_env(5)
+    key = jax.random.PRNGKey(0)
+    s = play_match(env, opponent("one_ply", 5), opponent("random", 5), 64, key)
+    assert s > 0.6
+    s = play_match(env, opponent("random", 5), opponent("random", 5), 128, key)
+    assert 0.3 < s < 0.7
+
+
+def test_search_act_runs():
+    env = make_env(5)
+    net = Network(5, channels=8, num_blocks=1, key=jax.random.PRNGKey(0))
+    s = play_match(
+        env,
+        make_search_act(net, env, 4),
+        opponent("random", 5),
+        8,
+        jax.random.PRNGKey(1),
+    )
+    assert 0.0 <= s <= 1.0
+
+
+@dataclasses.dataclass
+class FakeConfig:
+    board_size: int = 5
+    seed: int = 0
+    iterations: int = 1
+    selfplay_batch: int = 16
+    selfplay_steps: int = 0
+    num_simulations: int = 4
+    train_batch: int = 64
+    train_steps_per_iter: int = 10
+    learning_rate: float = 1e-3
+    channels: int = 8
+    num_blocks: int = 1
+    eval_every: int = 1
+    checkpoint_dir: str = "x"
+
+    @classmethod
+    def from_dict(cls, d):
+        return cls(**d)
+
+
+def fake_api():
+    def train(cfg, callback, verbose):
+        model = Network(
+            cfg.board_size,
+            channels=cfg.channels,
+            num_blocks=cfg.num_blocks,
+            key=jax.random.PRNGKey(0),
+        )
+        for it in range(1, 10_000):
+            if callback(
+                it, model, {"train_steps": it * cfg.train_steps_per_iter, "games": it}
+            ):
+                return
+        raise AssertionError("clock never ran out")
+
+    return FakeConfig, train
+
+
+def test_objective_runs_to_budget_and_reports_rungs():
+    cm = CostModel(
+        a_move=0.0, b_move=0.0, a_train=1.0, b_train=0.0
+    )  # 1 s per train step
+    # Score rises with the learning rate so TPE has something to see.
+    scorer = lambda model, env, opps, games, sims, seed: {"mean": 0.5}
+    obj = make_objective(cm, budget_s=160.0, train_api=fake_api, scorer=scorer)
+    study = optuna.create_study(direction="maximize")
+    study.optimize(obj, n_trials=2)
+    t = study.trials[0]
+    assert t.state == optuna.trial.TrialState.COMPLETE
+    assert t.value == 0.5
+    assert sorted(t.intermediate_values) == [10, 40, 160]
