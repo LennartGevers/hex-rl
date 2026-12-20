@@ -376,6 +376,7 @@ dependencies = [
     { name = "pytest" },
     { name = "ruff" },
     { name = "seaborn" },
+    { name = "svgwrite" },
     { name = "tqdm" },
 ]
 
@@ -401,6 +402,7 @@ requires-dist = [
     { name = "pytest", specifier = ">=9.2.0" },
     { name = "ruff", specifier = ">=0.17.7" },
     { name = "seaborn", specifier = ">=0.13.2" },
+    { name = "svgwrite", specifier = ">=1.4.3" },
     { name = "torch", marker = "extra == 'hexlib'", specifier = ">=2.16.0" },
     { name = "tqdm", specifier = ">=4.70.1" },
 ]
