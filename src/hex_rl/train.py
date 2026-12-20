@@ -1,11 +1,20 @@
 """AlphaZero-style training loop for Hex: self-play -> replay buffer -> SGD.
 
-Run with ``uv run hex-rl --help``.
+From the shell: ``uv run hex-rl --help``. From Python (notebooks, HPO)::
+
+    from hex_rl import Config, train
+
+    result = train(Config(iterations=20), checkpoint_dir="")
+    result.model           # trained Network
+    result.history         # one metrics dict per iteration
+    result.final_win_rate  # last eval vs. random
 """
 
 import argparse
 import dataclasses
+import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 
 import equinox as eqx
@@ -45,7 +54,29 @@ class Config:
     eval_every: int = 10
     eval_games: int = 128
     eval_simulations: int = 16
-    checkpoint_dir: str = "checkpoints"
+    checkpoint_dir: str = "checkpoints"  # "" = no checkpoints
+    # stop after this many seconds of wall time (0 = no limit); the run always
+    # finishes its current iteration and evaluates before stopping
+    time_budget_s: float = 0.0
+
+    def to_dict(self) -> dict:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> Config:
+        """Build a Config, rejecting unknown keys (catches typos in HPO spaces)."""
+        names = {f.name for f in dataclasses.fields(cls)}
+        unknown = set(d) - names
+        if unknown:
+            raise ValueError(f"unknown Config fields: {sorted(unknown)}")
+        return cls(**d)
+
+    def save(self, path: str | Path) -> None:
+        Path(path).write_text(json.dumps(self.to_dict(), indent=2))
+
+    @classmethod
+    def load(cls, path: str | Path) -> Config:
+        return cls.from_dict(json.loads(Path(path).read_text()))
 
 
 def loss_fn(model: Network, batch: Sample, value_weight: float):
@@ -101,7 +132,95 @@ def make_eval_vs_random(env, num_games: int, num_simulations: int):
     return evaluate
 
 
-def train(cfg: Config) -> Network:
+@dataclasses.dataclass
+class TrainResult:
+    """What :func:`train` returns.
+
+    ``history`` has one dict per iteration with keys ``iteration``, ``games``,
+    ``buffer``, ``train_steps`` (cumulative SGD steps), ``selfplay_s``,
+    ``train_s``, ``elapsed_s`` and, once training has started, ``loss``,
+    ``policy_loss``, ``value_loss``. Iterations that ran an evaluation also carry
+    ``win_rate`` (vs. uniform random).
+    """
+
+    model: Network
+    config: Config
+    history: list[dict] = dataclasses.field(default_factory=list)
+    checkpoints: list[Path] = dataclasses.field(default_factory=list)
+    stopped_early: bool = False
+
+    @property
+    def evals(self) -> list[dict]:
+        """The iterations that ran an evaluation."""
+        return [h for h in self.history if "win_rate" in h]
+
+    @property
+    def final_win_rate(self) -> float | None:
+        evals = self.evals
+        return evals[-1]["win_rate"] if evals else None
+
+
+# Called after every iteration as ``callback(iteration, model, metrics)``.
+# Return True to stop training (e.g. an HPO pruner); anything else continues.
+Callback = Callable[[int, Network, dict], bool | None]
+
+
+def init_model(cfg: Config, key: jax.Array) -> Network:
+    """The untrained network that ``cfg`` describes."""
+    env = make_env(cfg.board_size)
+    return Network(
+        cfg.board_size,
+        channels=cfg.channels,
+        num_blocks=cfg.num_blocks,
+        in_channels=env.observation_shape[-1],
+        key=key,
+    )
+
+
+def save_checkpoint(path: str | Path, model: Network) -> Path:
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    eqx.tree_serialise_leaves(path, model)
+    return path
+
+
+def load_checkpoint(path: str | Path, cfg: Config | None = None) -> Network:
+    """Load a ``.eqx`` checkpoint written by :func:`train`.
+
+    The architecture comes from ``cfg``; without one, from the ``config.json``
+    that :func:`train` writes next to its checkpoints.
+    """
+    path = Path(path)
+    if cfg is None:
+        cfg = Config.load(path.parent / "config.json")
+    skeleton = init_model(cfg, jax.random.PRNGKey(0))
+    return eqx.tree_deserialise_leaves(path, skeleton)
+
+
+def train(
+    cfg: Config | dict | None = None,
+    /,
+    *,
+    callback: Callback | None = None,
+    verbose: bool = True,
+    model: Network | None = None,
+    **overrides,
+) -> TrainResult:
+    """Run AlphaZero-style training and return the trained net plus its metrics.
+
+    ``train(Config(iterations=20))``, ``train(iterations=20)`` and
+    ``train(cfg, iterations=20)`` all work: keyword overrides are applied on top
+    of ``cfg`` (default ``Config()``); ``cfg`` may also be a plain dict of field
+    values, e.g. hyperparameters sampled by an HPO library. Pass ``model`` to continue from an existing
+    network (it must match ``cfg``'s architecture). ``verbose=False`` silences the
+    per-iteration log. Checkpoints are written only if ``cfg.checkpoint_dir`` is
+    non-empty; training stops early once ``cfg.time_budget_s`` (if > 0) is spent
+    or ``callback`` returns True.
+    """
+    if isinstance(cfg, dict):
+        cfg = Config.from_dict(cfg)
+    cfg = dataclasses.replace(cfg or Config(), **overrides)
+    log = print if verbose else (lambda *a, **k: None)
     env = make_env(cfg.board_size)
     num_actions = env.num_actions
     obs_shape = env.observation_shape
@@ -109,13 +228,8 @@ def train(cfg: Config) -> Network:
 
     key = jax.random.PRNGKey(cfg.seed)
     key, init_key = jax.random.split(key)
-    model = Network(
-        cfg.board_size,
-        channels=cfg.channels,
-        num_blocks=cfg.num_blocks,
-        in_channels=obs_shape[-1],
-        key=init_key,
-    )
+    if model is None:
+        model = init_model(cfg, init_key)
     assert model.num_actions == num_actions
     optimizer = optax.adamw(cfg.learning_rate, weight_decay=cfg.weight_decay)
     opt_state = optimizer.init(eqx.filter(model, eqx.is_array))
@@ -125,11 +239,17 @@ def train(cfg: Config) -> Network:
     evaluate = make_eval_vs_random(env, cfg.eval_games, cfg.eval_simulations)
     buffer = ReplayBuffer(cfg.buffer_capacity, obs_shape, num_actions)
     np_rng = np.random.default_rng(cfg.seed)
-    ckpt_dir = Path(cfg.checkpoint_dir)
+    ckpt_dir = Path(cfg.checkpoint_dir) if cfg.checkpoint_dir else None
+    if ckpt_dir is not None:
+        ckpt_dir.mkdir(parents=True, exist_ok=True)
+        cfg.save(ckpt_dir / "config.json")
 
-    print(
+    result = TrainResult(model=model, config=cfg)
+    log(
         f"Hex {cfg.board_size}x{cfg.board_size}, {num_actions} actions, obs {obs_shape}, rollout {steps} moves"
     )
+    start = time.time()
+    total_train_steps = 0
     for it in range(1, cfg.iterations + 1):
         t0 = time.time()
         key, sp_key = jax.random.split(key)
@@ -139,28 +259,58 @@ def train(cfg: Config) -> Network:
         n_games = int(np.asarray(traj.terminated).sum())
         t_sp = time.time() - t0
 
-        metrics = {}
+        t1 = time.time()
+        losses = {}
         if len(buffer) >= cfg.min_buffer:
+            total_train_steps += cfg.train_steps_per_iter
             for _ in range(cfg.train_steps_per_iter):
                 batch = buffer.sample(np_rng, cfg.train_batch)
-                model, opt_state, metrics = train_step(model, opt_state, batch)
-        metrics = {k: float(v) for k, v in metrics.items()}
+                model, opt_state, losses = train_step(model, opt_state, batch)
+        losses = {k: float(v) for k, v in losses.items()}
+        t_train = time.time() - t1
+
+        metrics = {
+            "iteration": it,
+            "games": n_games,
+            "buffer": len(buffer),
+            "train_steps": total_train_steps,
+            "selfplay_s": t_sp,
+            "train_s": t_train,
+            **losses,
+        }
         msg = f"iter {it:4d} | games {n_games:4d} | buffer {len(buffer):6d} | selfplay {t_sp:5.1f}s"
-        if metrics:
-            msg += f" | loss {metrics['loss']:.3f} (pol {metrics['policy_loss']:.3f}, val {metrics['value_loss']:.3f})"
-        print(msg, flush=True)
+        if losses:
+            msg += f" | loss {losses['loss']:.3f} (pol {losses['policy_loss']:.3f}, val {losses['value_loss']:.3f})"
+        log(msg, flush=True)
 
-        if it % cfg.eval_every == 0 or it == cfg.iterations:
+        out_of_time = cfg.time_budget_s > 0 and time.time() - start >= cfg.time_budget_s
+        last = it == cfg.iterations or out_of_time
+        if it % cfg.eval_every == 0 or last:
             key, ev_key = jax.random.split(key)
-            win = float(evaluate(model, ev_key))
-            print(f"           eval vs random: win rate {win:.3f}", flush=True)
-            ckpt_dir.mkdir(parents=True, exist_ok=True)
-            eqx.tree_serialise_leaves(
-                ckpt_dir / f"model_{cfg.board_size}x{cfg.board_size}_{it:05d}.eqx",
-                model,
+            metrics["win_rate"] = float(evaluate(model, ev_key))
+            log(
+                f"           eval vs random: win rate {metrics['win_rate']:.3f}",
+                flush=True,
             )
+            if ckpt_dir is not None:
+                name = f"model_{cfg.board_size}x{cfg.board_size}_{it:05d}.eqx"
+                result.checkpoints.append(save_checkpoint(ckpt_dir / name, model))
 
-    return model
+        metrics["elapsed_s"] = time.time() - start
+        result.history.append(metrics)
+        result.model = model
+        if out_of_time:
+            log(
+                f"time budget of {cfg.time_budget_s:.0f}s used up after {it} iterations"
+            )
+            result.stopped_early = it < cfg.iterations
+            break
+        if callback is not None and callback(it, model, metrics):
+            log(f"stopped by callback after {it} iterations")
+            result.stopped_early = it < cfg.iterations
+            break
+
+    return result
 
 
 def parse_args(argv=None) -> Config:
@@ -175,4 +325,4 @@ def parse_args(argv=None) -> Config:
 
 
 def main(argv=None) -> None:
-    train(parse_args(argv))
+    train(parse_args(argv))  # the CLI is just argparse around train()
