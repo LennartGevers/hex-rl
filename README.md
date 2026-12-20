@@ -59,17 +59,22 @@ uv run --extra hpo --extra cuda python scripts/gpu_smoke_test.py \
     --workers 2 --wandb-project hex-rl --wandb-entity lgevers-ai
 ```
 
-A real study, one worker per GPU (calibrate `cost_model.json` on the MacBook Air first
-with `python -m hex_rl.hpo.cost`):
+A real round: the launcher starts one worker per visible GPU on a shared study, logs each
+to `runs/<study>/worker<i>.log`, prints a status line every 10 minutes and the top trials
+at the end. `--trials` is the total for the round. `cost_model.json` in the repo root is the
+MacBook Air M4 calibration and the default `--cost-model`; W&B defaults to project `hex-rl`,
+entity `lgevers-ai` (`--wandb-project ""` turns it off).
 
 ```bash
-for gpu in 0 1; do
-  CUDA_VISIBLE_DEVICES=$gpu XLA_PYTHON_CLIENT_PREALLOCATE=false \
-  uv run --extra hpo --extra cuda python -m hex_rl.hpo.run \
-      --cost-model cost_model.json --study round1 --trials 150 \
-      --wandb-project hex-rl --wandb-entity lgevers-ai > runs/round1-gpu$gpu.log 2>&1 &
-done
+mkdir -p runs && nohup uv run --extra hpo --extra cuda python scripts/launch_hpo.py \
+    --study round1 --trials 300 > runs/round1.log 2>&1 &
+tail -f runs/round1.log
 ```
+
+Running the same command again resumes the study. Other `hex_rl.hpo.run` flags pass
+through (`--budget-s`, `--base '{...}'`, `--final-opponents ''`, ...). `--gpus 0` picks
+GPUs; `--workers-per-gpu 2` packs small trials two to a GPU. Ctrl-C (or `kill -INT`) stops
+all workers.
 
 Where the data goes:
 

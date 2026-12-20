@@ -1,0 +1,10 @@
+{
+  "a_move": 0.010027272958375,
+  "b_move": 2.242886812903302e-12,
+  "a_train": 0.00971217466594129,
+  "b_train": 9.004900538692042e-12,
+  "machine": "macOS-15.6.1-arm64-arm-64bit-Mach-O | arm | jax 0.12.1",
+  "feature_factor": 1.1182564167416194,
+  "prune_factor": 1.0256165858595088,
+  "knowledge_train_factor": 1.0139822342156104
+}
