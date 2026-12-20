@@ -187,12 +187,24 @@ class TransformerNetwork(eqx.Module):
     def __call__(
         self, obs: Shaped[Array, "n n c"]
     ) -> tuple[Float[Array, " a"], Float[Array, ""]]:
+        return self.heads(self.trunk(obs))
+
+    def trunk(self, obs: Shaped[Array, "n n c"]) -> Float[Array, "t d"]:
+        """Shared body: embedding + transformer blocks (for auxiliary heads)."""
         # obs[x, y] -> token x * n + y, matching pgx's action index.
         tokens = obs.astype(jnp.float32).reshape(-1, obs.shape[-1])
         x = jax.vmap(self.embed)(tokens) + self.pos
         for block in self.blocks:
             x = block(x)
-        x = jax.vmap(self.norm)(x)
+        return jax.vmap(self.norm)(x)
+
+    @staticmethod
+    def cells(x: Float[Array, "t d"]) -> Float[Array, "t d"]:
+        return x
+
+    def heads(
+        self, x: Float[Array, "t d"]
+    ) -> tuple[Float[Array, " a"], Float[Array, ""]]:
         pooled = jnp.mean(x, axis=0)
         cell_logits = jax.vmap(self.policy)(x)
         logits = jnp.append(cell_logits, self.swap(pooled))
