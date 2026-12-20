@@ -34,7 +34,11 @@ from hex_rl.hpo import space
 from hex_rl.hpo.cost import CostModel, SimClock, forward_flops
 from hex_rl.hpo.storage import TrialStore, WandbLogger, make_storage
 
-RUNGS = (1 / 16, 1 / 4, 1.0)  # fractions of the budget where trials are scored
+# Fractions of the budget where trials are scored. The pruner's rungs grow by
+# the reduction factor (4): 1/32 -> 1/8 -> 1/2, then the full budget. A cheap
+# first rung matters most: most trials stop there (round 1, 2026-12-20: with
+# the first rung at 1/16 trials were far too expensive on the GPUs).
+RUNGS = (1 / 32, 1 / 8, 1 / 2, 1.0)
 
 
 def _train_api():
@@ -196,7 +200,7 @@ def make_objective(
 
 
 def _final_opponents(spec: str) -> tuple[str, ...]:
-    """Parse --final-opponents; drop hexlib anchors (with a warning) if torch
+    """Parse an opponent list; drop hexlib anchors (with a warning) if torch
     is missing, so a worker without the hexlib extra still runs."""
     from hex_rl.hpo.evaluate import JAX_OPPONENTS
 
@@ -206,8 +210,8 @@ def _final_opponents(spec: str) -> tuple[str, ...]:
             import torch  # noqa: F401
         except ImportError:
             print(
-                f"WARNING: --final-opponents {spec} needs torch (`uv sync --extra hexlib`);"
-                " scoring the final rung without them"
+                f"WARNING: opponents {spec} need torch (`uv sync --extra hexlib`);"
+                " scoring without the hexlib ones"
             )
             names = tuple(n for n in names if n in JAX_OPPONENTS)
     return names
@@ -249,10 +253,17 @@ def main(argv=None) -> None:
     )
     p.add_argument("--eval-games", type=int, default=128)
     p.add_argument("--eval-simulations", type=int, default=16)
-    p.add_argument("--opponents", default="one_ply", help="comma-separated, every rung")
+    p.add_argument(
+        "--opponents",
+        default="one_ply,path_bridge,strong7",
+        help="comma-separated, every rung; the score is their mean. one_ply alone "
+        "saturated at 1.0 within minutes in round 1 (2026-12-20), so the pruner "
+        "could not rank trials; path_bridge grades early rungs, strong7 (Lenny's "
+        "baseline, needs the hexlib extra) grades later ones",
+    )
     p.add_argument(
         "--final-opponents",
-        default="bridge,strong7",
+        default="bridge",
         help="comma-separated, added at the final rung only; hexlib bots or networks "
         "(needs `uv sync --extra hexlib`); empty string = none",
     )
@@ -274,7 +285,8 @@ def main(argv=None) -> None:
         sampler=optuna.samplers.TPESampler(
             multivariate=True, group=True, constant_liar=True
         ),
-        # Rungs at budget/16, /4, /1 (= RUNGS); keep the top quarter at each rung.
+        # Rungs at budget/32, /8, /2 (= RUNGS[:-1]); keep the top quarter at each.
+        # A study started with other rungs should not be resumed: start a new one.
         pruner=optuna.pruners.SuccessiveHalvingPruner(
             min_resource=int(args.budget_s * RUNGS[0]),
             reduction_factor=4,
@@ -284,7 +296,7 @@ def main(argv=None) -> None:
     objective = make_objective(
         CostModel.load(args.cost_model),
         budget_s=args.budget_s,
-        opponents=tuple(args.opponents.split(",")),
+        opponents=_final_opponents(args.opponents),
         final_opponents=_final_opponents(args.final_opponents),
         eval_games=args.eval_games,
         eval_simulations=args.eval_simulations,
