@@ -129,6 +129,63 @@ def test_objective_runs_to_budget_and_reports_rungs():
     assert sorted(t.intermediate_values) == [10, 40, 160]
 
 
+class FakeWandb:
+    def __init__(self):
+        self.started, self.logged, self.finished = [], [], []
+
+    def start(self, name, config, out_dir):
+        self.started.append(name)
+        return f"run-{len(self.started)}"
+
+    def log(self, metrics, step=None):
+        self.logged.append((step, metrics))
+
+    def summary(self, **kv):
+        pass
+
+    def finish(self, state):
+        self.finished.append(state)
+
+
+def test_objective_writes_run_folder(tmp_path):
+    import json
+
+    from hex_rl.hpo.storage import make_storage
+
+    cm = CostModel(a_move=0.0, b_move=0.0, a_train=1.0, b_train=0.0)
+    scores = iter([0.2, 0.9, 0.5] * 2)
+    scorer = lambda *a, **k: {"mean": next(scores)}
+    wb = FakeWandb()
+    obj = make_objective(
+        cm,
+        budget_s=160.0,
+        train_api=fake_api,
+        scorer=scorer,
+        run_dir=tmp_path,
+        keep_checkpoints=2,
+        wandb=wb,
+    )
+    storage = make_storage(str(tmp_path / "optuna.journal"))
+    study = optuna.create_study(direction="maximize", storage=storage)
+    study.optimize(obj, n_trials=1)
+
+    d = tmp_path / "trial_0000"
+    assert json.loads((d / "config.json").read_text())["board_size"] == 5
+    info = json.loads((d / "trial.json").read_text())
+    assert info["state"] == "COMPLETE" and info["wandb_run_id"] == "run-1"
+    # Rung scores 0.2, 0.9, 0.5: the worst (rung 1) is deleted.
+    assert sorted(p.name for p in d.glob("*.eqx")) == [
+        "model_rung2_00040s.eqx",
+        "model_rung3_00160s.eqx",
+    ]
+    lines = (d / "metrics.jsonl").read_text().splitlines()
+    assert len(lines) == len(wb.logged) and "sim_cpu_s" in json.loads(lines[0])
+    assert wb.finished == ["COMPLETE"]
+    # The journal file holds the study; a second process could load it.
+    again = optuna.load_study(study_name=study.study_name, storage=storage)
+    assert again.trials[0].value == 0.5
+
+
 def test_knowledge_factors_scale_the_clock():
     cm = CostModel(
         a_move=1.0,

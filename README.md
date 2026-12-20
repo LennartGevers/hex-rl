@@ -41,3 +41,44 @@ render(state, index=3, heat=visits)      # one game of a batch, MCTS visits shad
 
 `animate` also takes a state stacked along time, as `lax.scan` returns it
 (pass `index=` for a batched scan), and drops frames after the game ended.
+
+## Hyperparameter search on the GPUs
+
+Install the HPO tools and the CUDA build of JAX (Linux with NVIDIA GPUs):
+
+```bash
+uv sync --extra hpo --extra cuda
+wandb login                      # once per machine
+```
+
+First check the machine with the smoke test: a few tiny trials, one worker per GPU,
+all writing to one study. It takes a few minutes and ends with PASS or FAIL.
+
+```bash
+uv run --extra hpo --extra cuda python scripts/gpu_smoke_test.py \
+    --workers 2 --wandb-project hex-rl --wandb-entity lgevers-ai
+```
+
+A real study, one worker per GPU (calibrate `cost_model.json` on the MacBook Air first
+with `python -m hex_rl.hpo.cost`):
+
+```bash
+for gpu in 0 1; do
+  CUDA_VISIBLE_DEVICES=$gpu XLA_PYTHON_CLIENT_PREALLOCATE=false \
+  uv run --extra hpo --extra cuda python -m hex_rl.hpo.run \
+      --cost-model cost_model.json --study round1 --trials 150 \
+      --wandb-project hex-rl --wandb-entity lgevers-ai > runs/round1-gpu$gpu.log 2>&1 &
+done
+```
+
+Where the data goes:
+
+| What | Where | Look at it with |
+|---|---|---|
+| Optuna study (params, scores, pruning) | `runs/<study>/optuna.journal`, shared by all workers | `optuna-dashboard runs/<study>/optuna.journal` |
+| Curves (loss, win rate, moves/s, simulated CPU s) | W&B, one run per trial, grouped by study; also `runs/<study>/trial_NNNN/metrics.jsonl` | wandb.ai, or pandas |
+| Checkpoints | `runs/<study>/trial_NNNN/model_rung*_*.eqx`, best 2 per trial by rung score (`--keep-checkpoints`) | `load_checkpoint(path)` (reads `config.json` next to it) |
+| Trial summary | `runs/<study>/trial_NNNN/trial.json`; `runs/<study>/summary.json` (all trials, best first) | any editor |
+
+Without network, `WANDB_MODE=offline` logs locally and `wandb sync runs/<study>/trial_*/wandb/offline-run-*`
+uploads later. Leave out `--wandb-project` to skip W&B.

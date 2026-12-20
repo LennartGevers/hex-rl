@@ -221,3 +221,7 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# HPO run data (Optuna journal, per-trial checkpoints) and W&B local files
+runs/
+wandb/
