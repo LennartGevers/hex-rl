@@ -8,7 +8,7 @@ import pytest
 from hex_rl.env import make_env
 from hex_rl.network import Network, make_network
 from hex_rl.selfplay import make_selfplay
-from hex_rl.train import Config, build_network, train
+from hex_rl.train import Config, build_network, load_checkpoint, train
 from hex_rl.transformer import (
     TransformerNetwork,
     alibi_init,
@@ -174,5 +174,9 @@ def test_train_smoke_transformer(tmp_path):
         eval_simulations=4,
         checkpoint_dir=str(tmp_path),
     )
-    train(cfg)
-    assert len(list(tmp_path.glob("*.eqx"))) == 1
+    result = train(cfg, verbose=False)
+    (ckpt,) = tmp_path.glob("*.eqx")
+    loaded = load_checkpoint(ckpt)  # architecture from config.json
+    assert isinstance(loaded, TransformerNetwork)
+    obs = jnp.zeros((3, 3, 4), dtype=bool)
+    np.testing.assert_allclose(loaded(obs)[0], result.model(obs)[0], atol=1e-6)
